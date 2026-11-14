@@ -13,7 +13,7 @@ it forward against every ask:
     python lagtrader.py --seconds 3600          # paper session -> lag_trades.db
     python lagtrader.py --settle                # settle open trades from Kalshi results (free)
     python lagtrader.py --grade                 # fills + every logged quote, scored against results
-    python lagtrader.py --sport tennis --db lag_tennis.db --min-side-fair 0.65   # tennis (ATP/WTA + Challengers)
+    python lagtrader.py --sport tennis --db lag_tennis.db --min-side-fair 0.65 --favourites   # tennis, + Kalshi favourites
 
 Read-only on both venues. Nothing here places orders.
 """
@@ -306,6 +306,62 @@ class LagFeed:
         return self.quotes.get(link[0].token_ids[outcome_index]) if link else None
 
 
+# --------------------------------------------------------------------------
+# Kalshi-only favourites (tennis): buy in-play favourites at the ask, whatever Polymarket says
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FavConfig:
+    """research (Nov 14 2026): every in-play Kalshi tennis print on a side rated 65%+ returned +4-5% after fees in
+    every gap band. This paper-tests that forward with flat stakes. "Favourite" is Kalshi's own ask, so the
+    strategy needs no second venue to trade (Polymarket is only used to find the matches)."""
+    min_ask: float = 0.65
+    max_ask: float = 0.95
+    assumed_edge: float = 0.045   # the backtest's average; it only sets the limit price (fair = cost × 1.045)
+    offer_every_s: float = 300.0  # offer each market at most this often, so entries spread over the match
+
+
+class KalshiFavourites:
+    """A second PaperTrader's clients, sharing a LagFeed's links and this tick's batched Kalshi books (no extra calls).
+
+    Fair value for a favourite is its own fee-inclusive ask × (1 + assumed_edge): with min_edge 0.03 that buys at the
+    best ask and at most about a cent above. Stake size comes from TraderConfig (flat: max_stake, huge Kelly)."""
+
+    SOURCE = "kalshi_fav"
+
+    def __init__(self, feed: LagFeed, config: FavConfig = FavConfig(), fee_rate: float = engine.KALSHI_TAKER_FEE_RATE):
+        self.feed, self.config, self.fee_rate = feed, config, fee_rate
+        self._offered: dict[str, float] = {}
+
+    def list_markets(self) -> list[KalshiMarket]:
+        return self.feed.list_markets()
+
+    def get_orderbook(self, ticker: str) -> OrderBook:
+        return self.feed.get_orderbook(ticker)
+
+    def get_markets(self, sports: Sequence[str] | None = None) -> list[SharpMarket]:
+        c, now, out = self.config, self.feed.clock(), []
+        for m, em in self.feed.links.values():
+            if not self.feed.tradable(m):
+                continue
+            for i, tk in enumerate(em.tickers):
+                b = self.feed._books.get(tk)
+                ask = b.best_ask if b is not None else None
+                if ask is None or not c.min_ask - 1e-9 <= ask <= c.max_ask + 1e-9:
+                    continue
+                if now - self._offered.get(tk, -math.inf) < c.offer_every_s:
+                    continue
+                self._offered[tk] = now
+                fair = min(0.99, (ask + self.fee_rate * ask * (1 - ask)) * (1 + c.assumed_edge))
+                p = (fair, 1 - fair) if i == 0 else (1 - fair, fair)
+                out.append(SharpMarket(event_id=em.sharp_event_id, sport=self.feed.config.sport, league=m.league,
+                                       sport_key=m.game, outcomes=m.outcomes, decimal_odds=(1 / p[0], 1 / p[1]),
+                                       book=self.SOURCE, timestamp=self.feed.wall(), start_time=m.start_time,
+                                       sharp_source=self.SOURCE))
+                break   # both sides can't be 65%+
+        return out
+
+
 class LagQuoteLog:
     """LagFeed recorder: buffers every logged side into `lag_quotes`, tagged with the run id. Flushes every
     `flush_every` rows or `flush_s` seconds, whichever comes first, so the dashboard is never far behind."""
@@ -440,6 +496,18 @@ def grade(db: TradeDB, rest: KalshiRestClient, run_id: str | None = None) -> str
 # CLI
 # --------------------------------------------------------------------------
 
+def run_together(traders: Sequence[PaperTrader], duration_s: float, poll_s: float,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+    """Tick several PaperTraders on one shared feed: the first one polls the books, the rest reuse them."""
+    end = clock() + duration_s
+    while clock() < end:
+        started = clock()
+        for t in traders:
+            t.tick()
+        sleep(max(0.0, poll_s - (clock() - started)))
+    return traders[0].summary
+
+
 def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
@@ -472,6 +540,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--shadow-max-match", type=float, default=ShadowLimits.max_match_usd)
     p.add_argument("--shadow-max-open", type=float, default=ShadowLimits.max_open_usd)
     p.add_argument("--shadow-max-daily-loss", type=float, default=ShadowLimits.max_daily_loss)
+    p.add_argument("--favourites", action="store_true",
+                   help="also run a second paper trader (own run id) buying in-play Kalshi favourites at flat stakes")
+    p.add_argument("--fav-min-ask", type=float, default=FavConfig.min_ask)
+    p.add_argument("--fav-max-ask", type=float, default=FavConfig.max_ask)
+    p.add_argument("--fav-stake", type=float, default=5.0, help="dollars per order, fees included")
+    p.add_argument("--fav-max-market", type=float, default=20.0, help="open dollars per Kalshi market")
+    p.add_argument("--fav-every", type=float, default=FavConfig.offer_every_s, help="seconds between offers per market")
     p.add_argument("--settle", action="store_true", help="settle open trades from Kalshi results and exit")
     p.add_argument("--grade", action="store_true", help="settle, then score fills and every logged quote")
     p.add_argument("--run", help="limit --grade / --settle to one run id")
@@ -487,6 +562,11 @@ def main(argv: list[str] | None = None) -> int:
         open_shadow = [r["ticker"] for r in db.shadow_unsettled()]
         if open_shadow:
             print("settled %d shadow orders, P&L $%+.2f" % settle_shadow(db, fetch_results(db, rest, sorted(set(open_shadow)))))
+        # Cache results for every recently quoted market, traded or not, so the every-ask tests (dashboard) can score
+        # them. Markets quiet for 30 min (the match is likely over), quoted in the last 3 days.
+        quoted = db.lag_quoted_tickers(since_ts=time.time() - 3 * 86400, quiet_s=1800)
+        got = fetch_results(db, rest, quoted)
+        print(f"results: {sum(v in ('yes', 'no') for v in got.values())} of {len(quoted)} quoted markets final")
         return 0
     if args.grade:
         print(grade(db, rest, args.run))
@@ -503,6 +583,16 @@ def main(argv: list[str] | None = None) -> int:
                        sizing=SizingConfig(kelly_multiplier=args.kelly, max_stake=args.max_stake, min_edge=args.min_edge))
     started = datetime.now(timezone.utc)
     trader = PaperTrader(feed, feed, db, cfg)
+    fav = None
+    if args.favourites:
+        favs = KalshiFavourites(feed, FavConfig(min_ask=args.fav_min_ask, max_ask=args.fav_max_ask,
+                                                offer_every_s=args.fav_every))
+        fav = PaperTrader(favs, favs, db, TraderConfig(
+            bankroll=args.bankroll, poll_interval=args.poll, latency_range=(args.latency_min, args.latency_max),
+            max_exposure_per_ticker=args.fav_max_market, max_edge=None, sports=None, min_fair=None,
+            sizing=SizingConfig(kelly_multiplier=1e9, max_stake=args.fav_stake, min_edge=0.03)))   # flat stakes
+        print(f"favourites run {fav.run_id}: Kalshi ask {args.fav_min_ask:.2f}-{args.fav_max_ask:.2f}, "
+              f"${args.fav_stake:g}/order, ${args.fav_max_market:g}/market")
     qlog.run_id = status["run_id"] = trader.run_id
     shadow = None
     if args.shadow:
@@ -515,17 +605,26 @@ def main(argv: list[str] | None = None) -> int:
     print(f"run {trader.run_id}: {len(feed.links)} linked matches, {len(trader.markets)} tradable Kalshi markets now")
     signal.signal(signal.SIGTERM, _interrupt)   # systemd stops services with SIGTERM: flush the log and record the run
     try:
-        summary = trader.run(args.seconds)
+        summary = trader.run(args.seconds) if fav is None else run_together([trader, fav], args.seconds, args.poll)
     except KeyboardInterrupt:
         summary = trader.summary
     finally:
         qlog.flush()
+        if fav is not None:
+            db.record_run(fav.run_id, seed=None, started_ts=started,
+                          duration_s=(datetime.now(timezone.utc) - started).total_seconds(), simulated=False,
+                          bankroll=args.bankroll, signals=fav.summary.signals, fills=fav.summary.fills,
+                          skips=dict(fav.summary.skips),
+                          config={"strategy": "kalshi_fav", "quotes_run_id": trader.run_id,
+                                  **{k: v for k, v in vars(args).items()}})
         db.record_run(trader.run_id, seed=None, started_ts=started,
                       duration_s=(datetime.now(timezone.utc) - started).total_seconds(), simulated=False,
                       bankroll=args.bankroll, signals=trader.summary.signals, fills=trader.summary.fills,
                       skips=dict(trader.summary.skips),
                       config={"strategy": "lag", **{k: v for k, v in vars(args).items()}, **feed.stats})
     print(summary)
+    if fav is not None:
+        print(f"favourites: {fav.summary}")
     if shadow is not None:
         print(f"shadow orders: {shadow.counts}")
     print(f"logged {qlog.logged:,} quotes; feed errors {feed.stats}. Grade later: python lagtrader.py --grade --db {args.db}")

@@ -6,7 +6,8 @@ import pytest
 from database import TradeDB
 from engine import BookLevel, SizingConfig
 from kalshi_client import KalshiEvent, KalshiOutcome, KalshiRestClient, OrderBook
-from lagtrader import ClobBooks, LagConfig, LagFeed, LagQuoteLog, grade_quotes, parse_clob_book
+from lagtrader import (ClobBooks, FavConfig, KalshiFavourites, LagConfig, LagFeed, LagQuoteLog, grade_quotes,
+                       parse_clob_book, run_together)
 from paper_trader import PaperTrader, SimClock, TraderConfig
 from polymarket_client import PolyMatch
 from tests.test_odds_client import FakeResponse, RecordingSession
@@ -410,3 +411,62 @@ def test_tennis_cli_uses_the_tennis_series(monkeypatch):
     assert seen["series"] == list(lagtrader.TENNIS_KALSHI_SERIES)
     with pytest.raises(SystemExit):
         lagtrader.main(["--sport", "tennis", "--games", "cs2", "--db", ":memory:", "--grade"])
+
+
+# -- Kalshi favourites -----------------------------------------------------------------
+
+def fav_setup(asks0=((0.70, 100),), asks1=((0.32, 100),), **fav):
+    rest = FakeRest({TK0: book(TK0, *asks0), TK1: book(TK1, *asks1)})
+    clock = SimClock()
+    db = TradeDB(":memory:")
+    feed, _ = feed_for(rest, FakeClob(quotes(0.50, 0.52)), clock=clock)
+    lag = PaperTrader(feed, feed, db, TraderConfig(sports=None, latency_range=(0.5, 0.5), max_edge=0.04,
+                                                   sizing=SizingConfig(min_edge=0.01, max_stake=50)),
+                      clock=clock, sleep=clock.sleep, seed=0)
+    favs = KalshiFavourites(feed, FavConfig(**fav))
+    trader = PaperTrader(favs, favs, db, TraderConfig(
+        sports=None, latency_range=(0.5, 0.5), max_exposure_per_ticker=20, max_edge=None, min_fair=None,
+        sizing=SizingConfig(kelly_multiplier=1e9, max_stake=5, min_edge=0.03)), clock=clock, sleep=clock.sleep, seed=1)
+    return lag, trader, favs, feed, db, clock
+
+
+def test_favourites_offer_only_the_kalshi_favourite_and_throttle():
+    lag, _, favs, feed, _, clock = fav_setup()
+    feed.get_markets()                                     # the lag trader's poll fills the shared books
+    (sm,) = favs.get_markets()
+    assert sm.sharp_source == "kalshi_fav"
+    assert sm.fair_probs[0] == pytest.approx((0.70 + 0.07 * 0.7 * 0.3) * 1.045)
+    assert favs.get_markets() == []                        # offered under 300s ago
+    clock.sleep(301)
+    assert len(favs.get_markets()) == 1
+
+
+def test_favourites_skip_outside_the_ask_range():
+    _, _, favs, feed, _, _ = fav_setup(asks0=((0.97, 100),), asks1=((0.05, 100),))
+    feed.get_markets()
+    assert favs.get_markets() == []
+
+
+def test_favourites_buy_flat_stakes_beside_the_lag_trader():
+    lag, fav, _, _, db, clock = fav_setup(asks0=((0.70, 100), (0.71, 100), (0.74, 100)))
+    run_together([lag, fav], duration_s=3.0, poll_s=1.5, clock=clock, sleep=clock.sleep)
+    t = db.trades_df(fav.run_id)
+    assert len(t) == 1 and t.ticker.iloc[0] == TK0 and t.sharp_source.iloc[0] == "kalshi_fav"
+    assert t.total_cost.iloc[0] <= 5.0 + 1e-9 and t.fill_price.iloc[0] <= 0.71
+    assert db.trades_df(lag.run_id).empty                  # both sides are outside the lag band
+
+
+def test_quoted_tickers_and_minute_asks(tmp_path):
+    with TradeDB(str(tmp_path / "q.db")) as db:
+        log = LagQuoteLog(db)
+        log.run_id = "r1"
+        rows = [dict(ts=t, ticker=TK0, event_id="poly:a", outcome_index=0, in_play=1, fair_prob=0.7, poly_spread=0.01,
+                     kalshi_ask=0.70, ask_size=10, edge=0.0, match_title="A vs B", side="A") for t in (0, 10, 70)]
+        rows.append({**rows[0], "ts": 80, "in_play": 0})
+        log.record(rows)
+        log.flush()
+        db.upsert_results({TK0: "yes"}, 100)
+        assert db.lag_quoted_tickers(since_ts=0, quiet_s=100, now=200) == [TK0]
+        assert db.lag_quoted_tickers(since_ts=0, quiet_s=100, now=150) == []
+        m = db.lag_minute_asks_df()
+        assert list(m.ts) == [0.0, 70.0] and set(m.result) == {"yes"}

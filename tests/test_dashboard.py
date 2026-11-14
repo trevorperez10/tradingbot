@@ -108,7 +108,7 @@ def app(monkeypatch, path):
 def test_dashboard_renders_all_views(monkeypatch, populated_db):
     at = app(monkeypatch, populated_db)
     assert not at.exception
-    assert [t.label for t in at.tabs] == ["Lag test", "Kalshi vs books", "Performance", "Trades", "Live feed",
+    assert [t.label for t in at.tabs] == ["Lag test", "Tennis", "Kalshi vs books", "Performance", "Trades", "Live feed",
                                           "Coverage & matcher"]
     labels = {m.label for m in at.metric}
     assert {"Trades", "Realized P&L", "ROI", "Win rate", "Avg latency", "Mean return", "t-stat"} <= labels
@@ -446,3 +446,55 @@ def test_no_quotes_and_no_heartbeat_warns(monkeypatch, tmp_path):
     _age_quotes(path, 40)
     at = app(monkeypatch, path)
     assert any("isn't writing" in w.value and "may have stopped" in w.value for w in at.warning)
+
+
+# --------------------------------------------------------------------------
+# Tennis tab
+# --------------------------------------------------------------------------
+
+def tennis_db(path):
+    """One in-play WTA match for 3 minutes: the favourite (Kalshi 0.70) won. One fill per strategy."""
+    import time as _time
+    from database import PaperTrade
+    t0 = _time.time() - 180
+    fav, dog = "KXWTAMATCH-26NOV14NOSSVI-SVI", "KXWTAMATCH-26NOV14NOSSVI-NOS"
+    rows = []
+    for k in range(120):
+        for ticker, side, fair, ask in ((fav, "Elina Svitolina", 0.72, 0.70), (dog, "Linda Noskova", 0.28, 0.31)):
+            fee = 0.07 * ask * (1 - ask)
+            rows.append(dict(run_id="ten-1", ts=t0 + 1.5 * k, ticker=ticker, event_id="poly:0xt", in_play=1,
+                             outcome_index=0 if side == "Linda Noskova" else 1, fair_prob=fair, poly_spread=0.01,
+                             kalshi_ask=ask, ask_size=40, kalshi_bid=ask - 0.02, edge=fair / (ask + fee) - 1,
+                             match_title="Linda Noskova vs Elina Svitolina", side=side))
+    when = datetime.fromtimestamp(t0 + 10, timezone.utc)
+    with TradeDB(path) as db:
+        db.insert_lag_quotes(rows)
+        db.upsert_results({fav: "yes", dog: "no"}, t0)
+        for run, src, price, n in (("ten-1", "polymarket", 0.70, 10), ("fav-1", "kalshi_fav", 0.70, 6)):
+            db.insert(PaperTrade(run_id=run, signal_ts=when, fill_ts=when, latency_s=0.7, ticker=fav,
+                                 event_id="poly:0xt", outcome_index=1, outcome_name="Elina Svitolina", sport="tennis",
+                                 sharp_book=src, sharp_source=src, sharp_odds=1 / 0.72, fair_prob=0.72,
+                                 signal_ask=price, fill_price=price, depth_contracts=40, depth_dollars=28.0,
+                                 contracts=n, stake=n * price, fee=0.15, total_cost=n * price + 0.15, edge=0.01,
+                                 size_reason="max_stake"))
+
+
+def test_tennis_tab_shows_both_strategies_and_the_every_ask_tests(monkeypatch, tmp_path):
+    main, ten = str(tmp_path / "lag.db"), str(tmp_path / "lag_tennis.db")
+    lag_db(main)
+    tennis_db(ten)
+    at = app(monkeypatch, main)
+    assert not at.exception
+    assert at.tabs[1].label == "Tennis"
+    strat = next(d.value for d in at.dataframe if "kind" in d.value.columns).set_index("strategy")
+    assert strat.loc["Kalshi favourites (flat $5)", "fills"] == 1
+    assert strat.loc["Polymarket gap (1-4%, fav 65%+)", "fills"] == 1
+    fav_every = strat.loc["Kalshi ask 65%-95% (any gap)"]
+    assert fav_every["fills"] in (3, 4) and fav_every["roi"] > 0     # 3 minutes, one ask per clock minute, it won
+    board = next(d.value for d in at.dataframe if "fav" in d.value.columns)
+    assert set(board["fav"]) == {"Buys (every 5 min)", "—"} and set(board["tour"]) == {"WTA"}
+    fills = next(d.value for d in at.dataframe if "strategy" in d.value.columns and "outcome_name" in d.value.columns)
+    assert set(fills["strategy"]) == {"Kalshi favourites (flat $5)", "Polymarket gap (1-4%, fav 65%+)"}
+    # the esports Lag test tab still reads lag.db, not the tennis DB
+    m = {x.label: x.value for x in at.metric}
+    assert m["Quotes logged"] == "80"

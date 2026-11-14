@@ -350,6 +350,20 @@ unchanged; Nov 14 2026):
   is the quote log: score favourites (fair >= 0.65) on every ask by edge band, matches not quotes. Challenger
   Polymarket books are often 3-5c wide, so many sides fail `max_spread` for trading but are still logged. Tennis
   start times are scheduled, not actual, so early "in-play" rows can be pre-match.
+- **Kalshi favourites paper trader** (`--favourites`; `KalshiFavourites` / `FavConfig` in lagtrader.py; on the server
+  from Nov 14 2026 ~23:00 UTC). A second PaperTrader in the same process with its own run id (runs config
+  `strategy: kalshi_fav`, fills `sharp_source = "kalshi_fav"`). It reuses the LagFeed's links and this tick's batched
+  books (`run_together`), so no extra API calls. Buys any in-play side whose **Kalshi** ask is 0.65-0.95, whatever
+  Polymarket says, at flat stakes: $5 an order, $20 a market, each market offered at most every 5 min. Fair is set to
+  the ask's cost × 1.045 (the backtest's average) with min_edge 0.03, which only acts as a limit price (best ask, at
+  most ~1c above). Polymarket is used only to find the matches, so a live version wouldn't need it.
+- **Decision rule for Kalshi favourites, fixed Nov 14 2026 before any data:** after at least 14 days (from Nov 14
+  22:21 UTC) **and** 150 settled matches, it passes only if (1) the favourites paper fills and (2) every in-play
+  ask at 0.65-0.95 (one per market per minute, `lag_minute_asks_df`) both show a positive return with t >= 2.5 by
+  match, and positive in both halves by match start. Anything less is a fail or "keep collecting"; don't widen the
+  ask range, change the stake or drop tours after looking. The dashboard Tennis tab shows the progress.
+- `--settle` also caches results for every market quoted in the last 3 days and quiet for 30 min
+  (`TradeDB.lag_quoted_tickers`), so the every-ask tests can score markets nobody traded.
 
 Capacity (`research/capacity.py`, Nov 14 2026; live rules since Nov 12, 2.6 days, 131 matches): caps scale with the
 bankroll (5% per order and per market). `lag_replay.Variant(consume=True)` keeps contracts taken at an ask gone while
@@ -424,8 +438,11 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
 - The service runs `lagtrader.py --seconds 86400 --db /var/lib/tradingbot/lag_trades.db`: one session (run id) a
   day, restarted by systemd after each day and after any crash (`Restart=always`, 30s). SIGTERM is turned into a
   clean stop, so quotes are flushed and the run recorded.
-- `lagtrader-tennis.service` runs the tennis version (`--sport tennis --min-side-fair 0.65`) into its own
-  `lag_tennis.db`, so the esports test is untouched. Not on the dashboard yet; read it with sqlite3 or a pull.
+- `lagtrader-tennis.service` runs the tennis version (`--sport tennis --min-side-fair 0.65 --favourites`) into its
+  own `lag_tennis.db`, so the esports test is untouched. The dashboard's **Tennis** tab (second) reads it through
+  `DASHBOARD_TENNIS_DB` (locally: the newest `lag_tennis*.db`): both strategies' paper P&L, the every-ask tests
+  (Kalshi favourites, Polymarket 65%+, the gap rule, baseline), favourites by gap band, a live board and recent fills.
+  The esports Lag test tab skips any DB with "tennis" in its name.
 - `lagtrader-settle.timer` runs `lagtrader.py --settle` hourly (both DBs), so the server's fills get their P&L without anyone
   logging in.
 - `lagtrader-dashboard.service` runs Streamlit bound to **127.0.0.1:8501 only**, with

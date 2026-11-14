@@ -2,6 +2,7 @@
 
     streamlit run dashboard.py
     DASHBOARD_DB=seeds_50.db streamlit run dashboard.py
+    DASHBOARD_TENNIS_DB=/var/lib/tradingbot/lag_tennis.db ...   # the Tennis tab's DB (default: ./lag_tennis*.db)
 
 Reads SQLite directly (paper_trades / runs / match_scans / match_results), so it
 shows whatever paper_trader.py, coverage.py or the buttons here have written.
@@ -99,7 +100,7 @@ def lag_db(selected: str) -> str | None:
     for path in dict.fromkeys([selected, *sorted(glob.glob("*.db"))]):
         if selected in newest:
             break
-        if not os.path.exists(path):
+        if not os.path.exists(path) or "tennis" in Path(path).name:   # tennis has its own tab
             continue
         try:
             with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con:
@@ -1044,6 +1045,199 @@ def lag_view(sessions: pd.DataFrame, trades: pd.DataFrame, load_quotes: Callable
 
 
 # --------------------------------------------------------------------------
+# Tennis (lagtrader.py --sport tennis --favourites): two paper strategies plus the every-ask tests
+# --------------------------------------------------------------------------
+
+TENNIS_SINCE = pd.Timestamp("2026-11-14 22:21:00", tz="UTC").timestamp()   # tennis service went live
+TENNIS_DECIDE = {"matches": 150, "days": 14, "t": 2.5}                      # pre-registered in CLAUDE.md
+FAV_MIN_ASK, FAV_MAX_ASK = lagtrader.FavConfig.min_ask, lagtrader.FavConfig.max_ask
+TENNIS_MIN_FAIR = 0.65                                                      # the tennis lag bot's --min-side-fair
+STRATEGY_NAMES = {"polymarket": "Polymarket gap (1-4%, fav 65%+)", "kalshi_fav": "Kalshi favourites (flat $5)"}
+TOUR_NAMES = {"KXATPMATCH": "ATP", "KXWTAMATCH": "WTA", "KXATPCHALLENGERMATCH": "ATP Challenger",
+              "KXWTACHALLENGERMATCH": "WTA Challenger"}
+
+
+def tennis_db() -> str | None:
+    env = os.environ.get("DASHBOARD_TENNIS_DB")
+    if env:
+        return env if os.path.exists(env) else None
+    found = [p for p in glob.glob("lag_tennis*.db") if os.path.exists(p)]
+    return max(found, key=db_mtime) if found else None
+
+
+@st.cache_data(ttl=5, show_spinner=False, max_entries=2)
+def load_tennis(path: str, mtime: float) -> dict:
+    """Everything the Tennis tab shows. All small: fills, sessions, one in-play ask per market per minute, and the
+    latest session's last 2 minutes of quotes for the board."""
+    with TradeDB(path) as db:
+        sessions = db.lag_sessions_df()
+        feed = db.feed_status_df()
+        beat = feed[feed["source"] == "lagtrader"]
+        board = pd.DataFrame()
+        if len(sessions):
+            last = sessions.iloc[-1]
+            board = db.lag_quotes_df(last["run_id"], since_ts=last["last"] - LIVE_WINDOW_S, columns=LAG_VIEW_COLS)
+        return {"sessions": sessions, "trades": db.trades_df(), "asks": db.lag_minute_asks_df(),
+                "beat": beat.iloc[0].to_dict() if len(beat) else None, "board": board}
+
+
+def tour_of(ticker: str) -> str:
+    return TOUR_NAMES.get(str(ticker).split("-", 1)[0], "Other")
+
+
+def _t_by_match(pnl: pd.Series) -> float:
+    return pnl.mean() / (pnl.std() / len(pnl) ** 0.5) if len(pnl) > 2 and pnl.std() > 0 else float("nan")
+
+
+def paper_summary(t: pd.DataFrame, name: str) -> dict:
+    done = t[t["status"] == "settled"]
+    pm = done.groupby("event_id")["pnl"].sum()
+    cost = done["total_cost"].sum()
+    return {"strategy": name, "kind": "Paper fills", "fills": len(t), "matches": t["event_id"].nunique(),
+            "settled matches": len(pm), "cost": t["total_cost"].sum(), "pnl": done["pnl"].sum(),
+            "roi": done["pnl"].sum() / cost if cost else float("nan"),
+            "expected": (done["edge"] * done["total_cost"]).sum() / cost if cost else float("nan"),
+            "t": _t_by_match(pm), "open": t.loc[t["status"] != "settled", "total_cost"].sum()}
+
+
+def ask_returns(a: pd.DataFrame) -> pd.DataFrame:
+    """Every-ask sample, resolved markets only, as a 1-contract buy held to the result after Kalshi's fee."""
+    a = a[a["result"].isin(["yes", "no"])]
+    cost = a["kalshi_ask"] + engine.KALSHI_TAKER_FEE_RATE * a["kalshi_ask"] * (1 - a["kalshi_ask"])
+    return a.assign(ret=(a["result"] == "yes") / cost - 1)
+
+
+def every_ask_summary(a: pd.DataFrame, name: str) -> dict:
+    pm = a.groupby("event_id")["ret"].mean()
+    return {"strategy": name, "kind": "Every ask (1 a minute)", "fills": len(a), "matches": a["event_id"].nunique(),
+            "settled matches": len(pm), "cost": float("nan"), "pnl": float("nan"),
+            "roi": a["ret"].mean() if len(a) else float("nan"), "expected": float("nan"), "t": _t_by_match(pm),
+            "open": float("nan")}
+
+
+def kalshi_fav(a: pd.DataFrame) -> pd.Series:
+    return a["kalshi_ask"].between(FAV_MIN_ASK - 1e-9, FAV_MAX_ASK + 1e-9)
+
+
+def lag_rule(a: pd.DataFrame) -> pd.Series:
+    spread_ok = a["poly_spread"].notna() & (a["poly_spread"] <= BOT_MAX_SPREAD + 1e-9)
+    return a["edge"].between(0.01 - 1e-9, 0.04 + 1e-9) & (a["fair_prob"] >= TENNIS_MIN_FAIR - 1e-9) & spread_ok
+
+
+def tennis_view(path: str | None) -> None:
+    if path is None:
+        st.info("No tennis database here. The server writes `/var/lib/tradingbot/lag_tennis.db` (set "
+                "`DASHBOARD_TENNIS_DB`), or run `python lagtrader.py --sport tennis --db lag_tennis.db --favourites`.")
+        return
+    d = load_tennis(path, db_mtime(path))
+    sessions, trades, asks, beat, board = d["sessions"], d["trades"], d["asks"], d["beat"], d["board"]
+    if sessions.empty:
+        st.info(f"`{Path(path).name}` has no tennis quotes yet.")
+        return
+    last = sessions["last"].max()
+    age, hb = time.time() - last, beat_age(beat)
+    if age <= STALE_AFTER_S:
+        st.success(f"Tennis bot running · last quote {age:.0f}s ago · {len(sessions)} session(s) since "
+                   f"{pd.to_datetime(sessions['start'].min(), unit='s', utc=True):%b %d %H:%M} UTC")
+    elif hb is not None and hb <= STALE_AFTER_S:
+        st.info(f"Tennis bot running (checked in {hb:.0f}s ago), no match linked right now. "
+                f"Last quote {age / 60:.0f} min ago.")
+    else:
+        st.warning(f"Tennis bot isn't writing: last quote {age / 60:.0f} min ago. See `deploy/status.sh`.")
+
+    tours = sorted(set(TOUR_NAMES.values()))
+    shown = st.multiselect("Tours", tours, default=tours, key="tennis_tours")
+    if len(trades):
+        trades = trades[trades["ticker"].map(tour_of).isin(shown)]
+    asks = asks[asks["ticker"].map(tour_of).isin(shown)] if len(asks) else asks
+    r = ask_returns(asks) if len(asks) else asks.assign(ret=[])
+
+    st.subheader("Strategies")
+    rows = [paper_summary(trades[trades["sharp_source"] == src] if len(trades) else trades, name)
+            for src, name in STRATEGY_NAMES.items()]
+    rows += [every_ask_summary(r[kalshi_fav(r)], f"Kalshi ask {FAV_MIN_ASK:.0%}-{FAV_MAX_ASK:.0%} (any gap)"),
+             every_ask_summary(r[r["fair_prob"] >= TENNIS_MIN_FAIR - 1e-9], "Polymarket 65%+ (any gap)"),
+             every_ask_summary(r[lag_rule(r)], "Polymarket gap rule"),
+             every_ask_summary(r, "Every in-play ask (baseline)")]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+        "strategy": "Strategy", "kind": "Measured on",
+        "fills": st.column_config.NumberColumn("Fills / asks", format="%d"),
+        "matches": st.column_config.NumberColumn("Matches", format="%d"),
+        "settled matches": st.column_config.NumberColumn("Settled matches", format="%d"),
+        "cost": st.column_config.NumberColumn("Spent", format="dollar"),
+        "pnl": st.column_config.NumberColumn("Settled P&L", format="dollar"),
+        "roi": st.column_config.NumberColumn("Return", format="percent",
+                                             help="Paper: settled P&L / settled cost. Every ask: mean 1-contract return"),
+        "expected": st.column_config.NumberColumn("Expected", format="percent",
+                                                  help="Edge at fill. For the favourites trader it is the assumed 4.5%"),
+        "t": st.column_config.NumberColumn("t (by match)", format="%.2f"),
+        "open": st.column_config.NumberColumn("Open", format="dollar")})
+    fav_r = r[kalshi_fav(r)]
+    days = (time.time() - TENNIS_SINCE) / 86400
+    st.caption(
+        f"**Decision rule, fixed before the data (CLAUDE.md):** after at least {TENNIS_DECIDE['days']} days and "
+        f"{TENNIS_DECIDE['matches']} settled matches, Kalshi favourites pass only if both the paper fills and every "
+        f"ask in {FAV_MIN_ASK:.0%}-{FAV_MAX_ASK:.0%} are positive with t ≥ {TENNIS_DECIDE['t']} by match, in both "
+        f"halves. Now: day {days:.1f} of {TENNIS_DECIDE['days']}, {fav_r['event_id'].nunique()} settled matches in the "
+        "every-ask sample. Count matches, not fills: one match is one bet. Results are cached hourly by the server's "
+        "settle job (markets quiet for 30 min).")
+
+    st.subheader("Kalshi favourites by gap to Polymarket")
+    st.caption("Every in-play ask priced 65-95c on Kalshi, grouped by how it compares with the Polymarket mid (edge "
+               "after Kalshi's fee if Polymarket is right). The backtest found +4-5% in every band, including when "
+               "Kalshi was dearer: if that holds, these rows are all positive.")
+    if fav_r.empty:
+        st.info("No resolved favourite asks yet: markets settle after the match, and results are fetched hourly.")
+    else:
+        bands = pd.cut(fav_r["edge"], [-1, -0.04, -0.02, 0, 0.02, 0.04, 10], right=False)
+        g = [{"gap band": str(b), "asks": len(x), "matches": x["event_id"].nunique(), "return": x["ret"].mean(),
+              "t": _t_by_match(x.groupby("event_id")["ret"].mean())} for b, x in fav_r.groupby(bands, observed=True)]
+        st.dataframe(pd.DataFrame(g), hide_index=True, width="stretch", column_config={
+            "gap band": "Edge vs Polymarket", "asks": "Asks", "matches": "Matches",
+            "return": st.column_config.NumberColumn("Return", format="percent"),
+            "t": st.column_config.NumberColumn("t (by match)", format="%.2f")})
+
+    st.subheader("Live board")
+    b = board[(board["in_play"] == 1) & board["ticker"].map(tour_of).isin(shown)] if len(board) else board
+    if b.empty:
+        st.info("No in-play tennis match quoted in the last 2 minutes.")
+    else:
+        b = b.sort_values("ts").groupby("ticker").tail(1)
+        b = b.assign(tour=b["ticker"].map(tour_of),
+                     fav=[("Buys (every 5 min)" if FAV_MIN_ASK - 1e-9 <= a <= FAV_MAX_ASK + 1e-9 else "—")
+                          if pd.notna(a) else "No ask" for a in b["kalshi_ask"]],
+                     lag=["Would buy" if ok else "—" for ok in lag_rule(b)])
+        st.dataframe(b.sort_values(["tour", "match_title", "side"])[
+            ["tour", "match_title", "side", "kalshi_ask", "kalshi_bid", "fair_prob", "edge", "poly_spread", "fav", "lag"]],
+            hide_index=True, width="stretch", column_config={
+                "tour": "Tour", "match_title": "Match", "side": "Player",
+                "kalshi_ask": st.column_config.NumberColumn("Kalshi ask", format="percent"),
+                "kalshi_bid": st.column_config.NumberColumn("Kalshi bid", format="percent"),
+                "fair_prob": st.column_config.NumberColumn("Polymarket", format="percent"),
+                "edge": st.column_config.NumberColumn("Edge vs Polymarket", format="percent"),
+                "poly_spread": st.column_config.NumberColumn("Poly spread", format="percent"),
+                "fav": "Kalshi favourites", "lag": "Polymarket gap"})
+
+    st.subheader("Recent paper fills")
+    if trades.empty:
+        st.info("No tennis paper fills yet.")
+    else:
+        f = trades.sort_values("fill_ts", ascending=False).head(100)
+        f = f.assign(strategy=f["sharp_source"].map(STRATEGY_NAMES).fillna(f["sharp_source"]),
+                     tour=f["ticker"].map(tour_of), when=pd.to_datetime(f["fill_ts"], utc=True, format="ISO8601"),
+                     result=f["won"].map({1: "Won", 0: "Lost"}).where(f["status"] == "settled", "Open"))
+        st.dataframe(f[["when", "strategy", "tour", "outcome_name", "fill_price", "fair_prob", "contracts", "total_cost",
+                        "result", "pnl"]], hide_index=True, width="stretch", column_config={
+            "when": st.column_config.DatetimeColumn("Filled (UTC)", format="MMM D HH:mm"),
+            "strategy": "Strategy", "tour": "Tour", "outcome_name": "Player",
+            "fill_price": st.column_config.NumberColumn("Price", format="%.2f"),
+            "fair_prob": st.column_config.NumberColumn("Fair used", format="percent"),
+            "contracts": st.column_config.NumberColumn("Contracts", format="%d"),
+            "total_cost": st.column_config.NumberColumn("Cost", format="dollar"),
+            "result": "Result", "pnl": st.column_config.NumberColumn("P&L", format="dollar")})
+
+
+# --------------------------------------------------------------------------
 # Page
 # --------------------------------------------------------------------------
 
@@ -1054,8 +1248,10 @@ def page(path: str, selected: list[str] | None) -> None:
         trades = trades[trades["run_id"].isin(selected)]
         runs = runs[runs["run_id"].isin(selected)]
     st.caption(f"`{Path(path).name}` · {trades['run_id'].nunique()} run(s) · {len(trades):,} trades")
-    lag_tab, compare, perf, trade_tab, feed_tab, cov = st.tabs(
-        ["Lag test", "Kalshi vs books", "Performance", "Trades", "Live feed", "Coverage & matcher"])
+    lag_tab, tennis_tab, compare, perf, trade_tab, feed_tab, cov = st.tabs(
+        ["Lag test", "Tennis", "Kalshi vs books", "Performance", "Trades", "Live feed", "Coverage & matcher"])
+    with tennis_tab:
+        tennis_view(tennis_db())
     with lag_tab:
         lag_path = lag_db(path)
         if lag_path is None:

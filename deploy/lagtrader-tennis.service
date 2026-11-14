@@ -9,7 +9,8 @@ WorkingDirectory=/opt/tradingbot
 # One session (run id) per day; systemd starts the next one when it ends, and after any crash.
 # Tennis runs as its own process and DB, so the esports test (lagtrader.service) is untouched. Paper trades only
 # sides Polymarket rates 65%+ (the backtest's favourite pattern); every linked side is still logged. No --shadow.
-ExecStart=/opt/tradingbot/.venv/bin/python -u lagtrader.py --sport tennis --min-side-fair 0.65 --seconds 86400 --db /var/lib/tradingbot/lag_tennis.db
+# --favourites: a second paper trader (own run id) buying in-play Kalshi favourites (ask 65-95c) at flat $5 stakes.
+ExecStart=/opt/tradingbot/.venv/bin/python -u lagtrader.py --sport tennis --min-side-fair 0.65 --favourites --seconds 86400 --db /var/lib/tradingbot/lag_tennis.db
 Restart=always
 RestartSec=30
 # lagtrader turns SIGTERM into a clean stop: buffered quotes are flushed and the run is recorded.

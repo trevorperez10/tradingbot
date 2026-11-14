@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import time
 import uuid
 from datetime import datetime
 from typing import Literal, Sequence
@@ -459,6 +460,23 @@ class TradeDB:
 
     def shadow_orders_df(self) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM shadow_orders ORDER BY created_ts", self.conn)
+
+    def lag_quoted_tickers(self, since_ts: float, quiet_s: float = 0.0, now: float | None = None) -> list[str]:
+        """Markets quoted since `since_ts` whose last quote is at least `quiet_s` old (their match is likely over)."""
+        cutoff = (time.time() if now is None else now) - quiet_s
+        return [r[0] for r in self.conn.execute(
+            "SELECT ticker FROM lag_quotes WHERE ts >= ? GROUP BY ticker HAVING MAX(ts) <= ?", (since_ts, cutoff))]
+
+    def lag_minute_asks_df(self, since_ts: float | None = None) -> pd.DataFrame:
+        """The first in-play quote with a Kalshi ask per market per minute, with the market's cached result: the
+        every-ask sample (quotes repeat every tick, so one a minute). Small even for weeks of quotes."""
+        where = "in_play = 1 AND kalshi_ask IS NOT NULL" + (" AND ts >= ?" if since_ts is not None else "")
+        return pd.read_sql_query(
+            "SELECT q.run_id, q.ts, q.ticker, q.event_id, q.fair_prob, q.poly_spread, q.kalshi_ask, q.edge, "
+            "q.match_title, q.side, r.result FROM lag_quotes q "
+            f"JOIN (SELECT MIN(rowid) AS rid FROM lag_quotes WHERE {where} GROUP BY ticker, CAST(ts / 60 AS INTEGER)) m "
+            "ON q.rowid = m.rid LEFT JOIN market_results r ON r.ticker = q.ticker",
+            self.conn, params=[since_ts] if since_ts is not None else [])
 
     def lag_sessions_df(self) -> pd.DataFrame:
         """One row per lagtrader session: first and last quote time, quote count. Cheap next to loading quotes."""
