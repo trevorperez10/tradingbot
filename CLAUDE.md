@@ -333,16 +333,17 @@ unchanged; Nov 14 2026):
   Comparing every pair (5.8k x 16k) was 100M+ fuzzy scores and hours; the windowed version takes 15s, same links.
 - Kalshi tennis is ~10x busier than esports: ~5k prints a market. `ktrades_par.py` fetches with threads and saves
   chunks (resumable); 6 threads drew many 429s, rerun with 1-2 threads to fill the gaps.
-- **No lag edge in tennis.** First pass (4,486 of 6,798 markets, 2,789 in-play matches, prints capped at 100, 2s
-  latency): in-play 0-2% +0.1% (t 0.2), 2-4% -3.6% (t -3.0), and bigger gaps lose more (to -24%). Kalshi is right
-  and Polymarket is stale: tennis points move prices faster than the 30s Polymarket median. The live rules
-  (1-4%, fair >= 35%) give +0.7% (t 0.65).
-- **But in-play favourites win more than priced, whatever the gap.** Every Kalshi print on a side Polymarket rates
-  65%+ returned +4-5% after fees in every edge band, including when Kalshi was 4%+ *dearer* than Polymarket
-  (t 5-8, both halves positive); 35-65% -6.9%, under 35% -35%. So it is a favourite-longshot pattern, not lag, and
-  the esports backtest's "edge came from favourites" may be the same thing. Caveat as before: prints are asks
-  someone took, which can carry the taker's information (buying the favourite right after a point). It needs a
-  forward every-ask test on live Kalshi tennis books before it counts.
+- **No lag edge and no favourite edge in tennis** (full data: 26.7M in-play prints, 3,399 matches, prints capped at
+  100, 2s latency). Every gap band loses: 0-2% -2.0% (t -3.4), 2-4% -2.4% (t -2.7), 10%+ -6.1%; the live rules
+  (1-4%, fair >= 35%) -2.3% (t -2.7). By Polymarket fair: <35% -9.1%, 35-65% -3.8%, 65-85% -1.6% (t -1.4), 85%+
+  -0.8%. Kalshi price 65-95c: -1.5% (t -1.5). Kalshi is right and Polymarket is stale: points move prices in seconds.
+- **Retracted: the "favourites win +4-5%" result was a sampling artifact.** It came from the first download pass
+  (4,486 of 6,798 markets), before the markets that hit 429s were refetched. Busy markets need more pages, so they
+  failed more often, and busy matches are the long, close ones where favourites lose: median 1.6k prints a match
+  where both markets came in the first pass vs 16.5k where neither did. Favourites returned +8.1% (t 8.1) on the
+  first group and -9.9% (t -4.8) on the second. **Lesson: never analyse a partial download whose failures can
+  correlate with the outcome; finish (or randomly sample) first.** The esports backtest fetched every market
+  sequentially, so it isn't affected, and its favourite result stands on its own.
 - **Forward test live since Nov 14 2026 22:21 UTC:** `lagtrader.py --sport tennis` (service `lagtrader-tennis`,
   `/var/lib/tradingbot/lag_tennis.db`) logs every linked tennis side. Kalshi series are `TENNIS_KALSHI_SERIES`
   (passed as `KalshiRestClient(series_tickers=...)`); Polymarket series atp / wta. Tennis SharpEvents carry no game
@@ -350,7 +351,8 @@ unchanged; Nov 14 2026):
   is the quote log: score favourites (fair >= 0.65) on every ask by edge band, matches not quotes. Challenger
   Polymarket books are often 3-5c wide, so many sides fail `max_spread` for trading but are still logged. Tennis
   start times are scheduled, not actual, so early "in-play" rows can be pre-match.
-- **Kalshi favourites paper trader** (`--favourites`; `KalshiFavourites` / `FavConfig` in lagtrader.py; on the server
+- **Kalshi favourites paper trader** (built on the retracted result above; its forward test will most likely fail)
+  (`--favourites`; `KalshiFavourites` / `FavConfig` in lagtrader.py; on the server
   from Nov 14 2026 ~23:00 UTC). A second PaperTrader in the same process with its own run id (runs config
   `strategy: kalshi_fav`, fills `sharp_source = "kalshi_fav"`). It reuses the LagFeed's links and this tick's batched
   books (`run_together`), so no extra API calls. Buys any in-play side whose **Kalshi** ask is 0.65-0.95, whatever
