@@ -168,6 +168,7 @@ def size_order(
     asks: Sequence[BookLevel],
     bankroll: float,
     config: SizingConfig = SizingConfig(),
+    existing_cost: float = 0.0,
 ) -> SizingResult:
     """Size a YES buy by fractional Kelly, capped by max stake and book depth.
 
@@ -177,6 +178,10 @@ def size_order(
     on the best ask's Kelly. Levels below min_edge are never taken. Finally,
     rounded fees are applied and contracts trimmed so total_cost respects the
     hard caps.
+
+    `existing_cost` is what this market's open position already cost. Kelly sizes the
+    whole position, not each order, so an edge that persists across scans can't keep
+    adding to it. That money still counts as bankroll for the Kelly calculation.
     """
     _check_prob(fair_prob)
     levels = sorted((lvl for lvl in asks if lvl.size > 0), key=lambda lvl: lvl.price)
@@ -202,7 +207,8 @@ def size_order(
         if lvl.price > limit + _EPS:
             break
         cost = lvl.price + fee_per_contract(lvl.price, config.fee_rate)
-        kelly_cap = bankroll * config.kelly_multiplier * kelly_fraction(fair_prob, cost)
+        kelly_cap = ((bankroll + existing_cost) * config.kelly_multiplier * kelly_fraction(fair_prob, cost)
+                     - existing_cost)
         cap = min(kelly_cap, hard_cap)
         cap_reason = "kelly" if kelly_cap <= hard_cap else "max_stake"
         affordable = math.floor((cap - spent) / cost + _EPS)

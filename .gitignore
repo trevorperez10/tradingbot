@@ -4,3 +4,10 @@ __pycache__/
 *.db
 *.sqlite3
 .env
+.claude/
+*.log
+*.db-*
+*.db.gz
+*.parquet
+*.pem
+*.key

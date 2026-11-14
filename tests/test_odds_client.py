@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 import pytest
+import requests
 from pydantic import ValidationError
 
 from mock_world import MockWorld
@@ -91,24 +92,31 @@ def test_parse_odds_api_picks_requested_book_and_skips_incomplete():
 
 
 class FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, status_code=200, headers=None):
         self.payload = payload
+        self.status_code = status_code
+        self.headers = headers or {}
 
     def raise_for_status(self):
-        pass
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
 
     def json(self):
         return self.payload
 
 
 class RecordingSession:
+    """Fake requests.Session: returns queued payloads (or FakeResponses) and records calls."""
     def __init__(self, payloads):
         self.payloads = list(payloads)
         self.calls = []
 
-    def get(self, url, params=None, timeout=None):
-        self.calls.append((url, params))
-        return FakeResponse(self.payloads.pop(0))
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append((url, params, headers or {}))
+        item = self.payloads.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item if isinstance(item, FakeResponse) else FakeResponse(item)
 
 
 def test_odds_api_client_requests_each_sport_key():
@@ -116,7 +124,7 @@ def test_odds_api_client_requests_each_sport_key():
     client = OddsApiClient("KEY", {"tennis": ["tennis_a", "tennis_b"], "esports": ["x"]}, session=session)
     markets = client.get_markets(sports=["tennis"])
     assert len(markets) == 1
-    assert [url.rsplit("/", 2)[-2] for url, _ in session.calls] == ["tennis_a", "tennis_b"]
+    assert [url.rsplit("/", 2)[-2] for url, *_ in session.calls] == ["tennis_a", "tennis_b"]
     params = session.calls[0][1]
     assert params["markets"] == "h2h" and params["oddsFormat"] == "decimal"
     assert params["bookmakers"] == "pinnacle"

@@ -309,3 +309,19 @@ def test_size_invariants_on_random_books():
         assert r.edge >= cfg.min_edge - 1e-9
         # Quarter Kelly never exceeds a quarter of the bankroll.
         assert r.total_cost <= 0.25 * bankroll + 0.01 * len(r.fills)
+
+
+def test_kelly_sizes_the_position_not_each_order():
+    # Quarter Kelly on $1000 at 0.50 vs 0.60 fair is $50 for the whole position.
+    cfg = SizingConfig(max_stake=500, **NO_FEE)
+    first = size_order(0.60, [BookLevel(0.50, 40)], 1000, cfg)
+    assert first.total_cost == pytest.approx(20.0)
+    second = size_order(0.60, [BookLevel(0.50, 1000)], 980, cfg, existing_cost=20.0)
+    assert second.total_cost == pytest.approx(30.0) and second.reason == "kelly"
+    third = size_order(0.60, [BookLevel(0.50, 1000)], 950, cfg, existing_cost=50.0)
+    assert not third.should_trade and third.reason == "kelly"
+
+
+def test_existing_position_above_kelly_blocks_more_buying():
+    r = size_order(0.5603, [BookLevel(0.52, 500)], 950, SizingConfig(), existing_cost=49.65)
+    assert not r.should_trade and r.reason == "kelly"

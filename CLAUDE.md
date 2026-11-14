@@ -1,18 +1,45 @@
 # Kalshi / Sharp-Book Paper Arbitrage Bot
 
-Paper-trading only. Compares devigged sharp sportsbook prices (mocked now, Pinnacle / The Odds API later)
-to Kalshi ask books for esports and tennis, then logs simulated fills. Nothing here places real orders.
+Paper-trading only. Compares devigged sharp sportsbook prices (OddsPapi: Pinnacle, then a fallback median; or mocks)
+to Kalshi ask books for esports and tennis, then logs simulated fills. A second strategy (`copytrader.py`) finds
+copyable esports traders from public Polymarket fills and paper-copies them on Kalshi and Polymarket US. Nothing here
+places real orders.
 
 ## Commands
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt   # setup
+python3 -m venv .venv && .venv/bin/pip install -U pip && .venv/bin/pip install --only-binary=cryptography -r requirements-dev.txt   # setup (old pip tries to build cryptography from source)
 .venv/bin/python -m pytest -q                                           # all tests
 .venv/bin/python -m pytest tests/test_engine.py -q                      # math only
 .venv/bin/python paper_trader.py --seconds 600 --seed 0                 # simulated 10-min run (finishes in seconds)
 .venv/bin/python paper_trader.py --realtime --seconds 120               # wall-clock run
 .venv/bin/python paper_trader.py --seeds 50 --db seeds_50.db           # 50 seeds + cross-seed distribution (~1 min)
+ODDSPAPI_API_KEY=... caffeinate -i .venv/bin/python sweep.py --games cs2 dota2 --hours 24   # full-day sweep, Pinnacle + fallback (~4 OddsPapi requests per game)
+.venv/bin/python sweep.py --grade                                       # settle what has resolved, report by price source (free)
+ODDSPAPI_API_KEY=... .venv/bin/python paper_trader.py --live --games cs2 --seconds 3600   # 1h live esports paper session (~9 OddsPapi requests)
+.venv/bin/python paper_trader.py --settle-live                          # later: settle open live trades from Kalshi results (free)
+.venv/bin/streamlit run dashboard.py                                   # dashboard at http://localhost:8501 (reads paper_trades.db)
+DASHBOARD_DB=seeds_50.db .venv/bin/streamlit run dashboard.py          # open a different DB by default
+ODDSPAPI_API_KEY=... .venv/bin/streamlit run dashboard.py              # enables the live Coverage scan button
+ODDSPAPI_API_KEY=... .venv/bin/python coverage.py --games cs2           # record a matcher coverage scan (~2 OddsPapi requests)
+.venv/bin/python copytrader.py backfill --days 30                       # Polymarket esports history -> copytrade.db (free, ~1-2h for 30 days)
+.venv/bin/python copytrader.py rank --delay 60                          # score wallets on delayed, fee-paying copies
+.venv/bin/python copytrader.py follow --seconds 3600                    # paper-copy on Kalshi + Polymarket US (free; --no-polyus for Kalshi only)
+.venv/bin/python copytrader.py settle                                   # settle copy trades from Kalshi / Polymarket US results
+.venv/bin/python polymarket_us.py --games cs2 dota2                     # Polymarket US esports markets + best prices (free)
+caffeinate -i .venv/bin/python lagtrader.py --seconds 3600              # in-play Kalshi vs Polymarket-mid paper test -> lag_trades.db (free)
+.venv/bin/python lagtrader.py --grade                                   # settle, then score fills + every logged quote by edge band
+.venv/bin/python lag_replay.py                                          # replay the variant grid over logged quotes, train/test holdout
+deploy/deploy.sh root@HOST                                              # install / update the always-on server copy of the lag test
+deploy/status.sh root@HOST                                              # is it running, quotes and fills per run
+deploy/pull_db.sh root@HOST                                             # snapshot the server DB to ./lag_trades_server.db
+.venv/bin/python polymarket_client.py --games cs2 --closed --days 2     # list Polymarket matches (free)
 .venv/bin/python view_logs.py                                           # report on every run in paper_trades.db
+ODDS_API_KEY=... .venv/bin/python odds_client.py --list-sports [--all]  # The Odds API sport keys (free call). It has NO esports (checked Nov 2026)
+ODDSPAPI_API_KEY=... .venv/bin/python oddspapi_client.py                # OddsPapi quota (unmetered)
+ODDSPAPI_API_KEY=... .venv/bin/python oddspapi_client.py --sample cs2   # live Pinnacle esports sample (costs 2 requests)
+.venv/bin/python kalshi_client.py --discover [--all-series] [--series KXLOLGAME]  # live match-winner series / events / tickers
+.venv/bin/python kalshi_client.py --discover --balance                  # + portfolio balance (needs Kalshi credentials)
 .venv/bin/python view_logs.py --db seeds_50.db --last 10                # most recent N runs
 .venv/bin/python view_logs.py --run <run_id> --run <run_id>             # specific runs
 ```
@@ -52,22 +79,465 @@ Max drawdown is computed on bankroll + cumulative realized P&L in fill order. Mo
 |---|---|---|
 | `engine.py` | Pure math: odds conversion, multiplicative devig, Kalshi fees, edge, fractional Kelly, book-walking sizing | done + tested |
 | `mock_world.py` | Shared simulated truth: log-odds random walk + jumps; Kalshi belief lags it (OU pull); `settle()` draws winners | done + tested |
-| `odds_client.py` | `SharpMarket` model, `OddsClient` protocol, `MockOddsClient`, `OddsApiClient` (The Odds API v4, h2h, decimal) | done; live API untested |
-| `kalshi_client.py` | `KalshiMarket`/`OrderBook` models, `KalshiClient` protocol, `MockKalshiClient`, read-only `PublicKalshiClient` | done; live API untested |
+| `games.py` | `detect_game()` from league names, Odds API sport keys and Kalshi tickers (lol / cs2 / valorant / dota2) | done + tested |
+| `odds_client.py` | `SharpMarket` (now with `start_time`, `sport_key`), `MockOddsClient`, `OddsApiClient` (`from_env` discovers esports keys, per-key cache `min_refresh_s`, quota headers), `ChainedOddsClient` fallback, `combine_lines` / `CompositeOddsClient` (Pinnacle, else median of other books), `BudgetedOddsClient`, `--list-sports` CLI | done; tested with recorded-shape fixtures, not live |
+| `oddspapi_client.py` | `OddsPapiClient`: Pinnacle esports moneylines (LoL / CS2 / Dota 2 / Valorant) as `SharpMarket`. Fixtures cached 1h, `/odds-by-tournaments` (3 tournaments per call) cached 5 min, 1s cooldown, `max_requests` cap, unmetered `account()`. `OddsPapiHistory` prices fixtures from free `/historical-odds` | done; tested with doc-shaped fixtures, not live |
+| `kalshi_client.py` | `KalshiAuth` (RSA-PSS signing), `KalshiRestClient` (series → events → `KalshiEvent`, order books, read-only balance/positions, 429/5xx retry), `OrderbookStream` (WebSocket snapshot + deltas, seq-gap check), `MockKalshiClient`, `--discover` CLI | done; tested with fixtures, not live |
 | `paper_trader.py` | `PaperTrader`: scan, size, simulated latency, re-read book, re-size as a limit order, log; `settle_open` + `MockSettler`; `SimClock` | done + tested |
 | `database.py` | `TradeDB` + `PaperTrade` model; SQLite `paper_trades` table, settlement, pandas export | done + tested |
 | `database.py` (`runs`) | One row per run: seed, config JSON, signals/fills, skip reasons | done + tested |
+| `matcher.py` | Esports entity resolution: `NameMatcher` (normalize + alias table + rapidfuzz), `EventResolver` links `SharpEvent`s to `KalshiEvent`s and outputs linked `KalshiMarket`s | done + tested |
+| `live.py` | `LiveSession`: budgeted OddsPapi loop (quota check, then retarget in-window matches, then one odds call) behind a 1.5s Kalshi order-book loop. `settle_live_trades` settles from Kalshi market results. Writes `feed_status` and a matcher scan per sharp check | done + tested; one live run crashed on an unhandled Kalshi timeout (since fixed), no full live hour completed yet |
+| `sweep.py` | `DailySweep`: 24h window priced from free history, Kalshi polled every 5s, each signal re-priced before it counts, trading stops before each match starts. `grade_report` splits results by price source | done + tested (simulated) |
+| `coverage.py` | Matcher coverage scans: live Kalshi match-winner events vs sharp markets → `match_scans` / `match_results` (per-event status, score, reason code, counterpart) | done + tested |
+| `dashboard.py` | Streamlit: Performance (KPIs, cumulative P&L, per-run returns), Trades (open exposure vs cash, filterable trade log), Coverage & matcher (coverage by game, reason codes, both sides' events), sidebar controls to run simulations and live scans | done + tested (AppTest) |
+| `polymarket_client.py` | `PolymarketClient`: Gamma esports moneyline matches (`PolyMatch`, series ids in `POLY_SERIES`) and Data API v2 fills with wallets (`PolyTrade`), cursor paging, 429 retry | done; tested with live-shaped fixtures, checked live |
+| `trader_scoring.py` | Pure pandas: price each leader buy at the follower's delay, hold-to-resolution copy return with Kalshi fees, per-match aggregation, train/test qualification, delay decay curve | done + tested |
+| `polymarket_us.py` | `PolyUsClient`: read-only Polymarket US (CFTC DCM) esports match-winner events as `KalshiEvent`, order books as `OrderBook` (short side = 1 - long bids), settlement as Kalshi-style `result`. Book cache + 429 cooldown | done + tested; checked live |
+| `copytrader.py` | `backfill` / `rank` / `follow` / `settle` CLI. `CopyFeed` turns leader buys into one-sided `SharpMarket`s, `CopyKalshi` exposes only the copied side's linked market on a venue, `CopySession` runs one unchanged `PaperTrader` per venue (`<run>` Kalshi, `<run>-pmus` Polymarket US) | done + tested; both venues traded in 4-min live checks, no live follow hour yet |
+| `lagtrader.py` | Live paper test: Polymarket CLOB mid as fair value vs batched Kalshi in-play books, PaperTrader with a max-edge cap, every comparison in `lag_quotes`, `--grade` scores fills and the whole quote set | done + tested; first 3-min live check ok |
+| `lag_replay.py` | Offline variant grid over `lag_quotes`: same execution rules as the bot, train/test split by match, pick on train t-stat, report test | done + tested; needs more settled data |
+| `shadow.py` | Shadow mode: for each paper signal, the order a live bot would send (Create Order V2, IOC bid), live risk limits, simulated IOC fill on the book at arrival, `shadow_orders` log + settlement. No network code | done + tested; live on the server from Nov 14 2026 |
 | `metrics.py` | Pure pandas: `summarize`, `per_run`, `distribution`, `max_drawdown` | done + tested |
 | `view_logs.py` | Markdown report; `--run`, `--last` filters; `report()` reused by `--seeds` | done + tested |
 
 Data flows one way: clients -> `paper_trader` -> `engine` (pure) -> `database` -> `metrics` -> `view_logs`.
 `engine.py` must stay free of I/O, clocks and randomness.
 
-Mocks: build one `MockWorld(seed, clock=...)` and pass it to both `MockOddsClient` and `MockKalshiClient`. The world advances lazily to `clock()` whenever either client reads it. Tests drive it with `FakeClock` from `tests/conftest.py`. The mock Kalshi side has one YES market per outcome, and its tickers link back to sharp events through `event_id`/`outcome_index`. Real Kalshi markets have no such link yet, so a name-mapping layer is still needed.
+Mocks: build one `MockWorld(seed, clock=...)` and pass it to both `MockOddsClient` and `MockKalshiClient`. The world advances lazily to `clock()` whenever either client reads it. Tests drive it with `FakeClock` from `tests/conftest.py`. The mock Kalshi side has one YES market per outcome, and its tickers link back to sharp events through `event_id`/`outcome_index`. Real Kalshi markets are linked by `matcher.py`.
 
 Execution model (paper_trader): each signal draws its own latency in `latency_range`. Signals in one tick are in flight together, so they execute in arrival order. After the delay the book is re-read. The re-size takes only levels at or below the signal's worst fill price, spends at most the dollars committed at signal time, and keeps the signal-time fair value. A skipped signal is counted as `after_latency:<reason>`. Exposure is capped per ticker (`max_exposure_per_ticker`). Kelly sizes off remaining cash. Open trades and exposure are scoped to `run_id`, because mock event ids repeat across seeds. Each seed is split with `np.random.SeedSequence(seed).spawn(4)` into separate world / odds / Kalshi / latency streams, so a given seed reproduces exactly and neighbouring seeds don't share streams.
 
+Matcher safety rules (matcher.py), which keep it from linking the wrong market:
+- Scores run 0–100 and the default threshold is 85. Both teams must clear it.
+- If the swapped orientation also clears it, the event is rejected (`ambiguous_orientation`).
+- Roster qualifiers (Academy, NXT, Rising, fe, ...) must agree exactly.
+- Names of 3 characters or fewer (T1, TL, KT) match only exactly or through the alias table.
+- Two different alias-table teams always score 0.
+- Game and start time must agree when both sides know them.
+- Exactly one candidate may survive, and a Kalshi event claimed by two sharp events rejects both.
+- Every rejection has a `reason`. A team the matcher refuses to link (e.g. "Movistar KOI" vs "KOI") is fixed by adding an alias in `DEFAULT_ALIASES` or a JSON file (`NameMatcher.with_alias_file`), never by lowering the threshold.
+- Feed Kalshi's per-side label (`yes_sub_title`) as `KalshiOutcome.label`, not the full question text.
+- Kalshi game detection uses exact series-ticker prefixes from `KALSHI_SERIES_GAMES`.
+
+Live credentials (environment only, never committed or printed):
+- `ODDSPAPI_API_KEY`: OddsPapi, the esports sharp source. Every metered call costs one request, including 4xx/5xx. The free tier is about 250 requests a month, enough to verify the integration but not to poll live. Watch `/account` (free). CS2 was checked live (Nov 2026): market 171 with outcomes 171/172 gave real Pinnacle prices, and all 3 priced fixtures linked to the right `KXCS2GAME` events at score 100. Dota 2 was checked live too: `/markets` names 161 "Winner" with outcomes 161 = team 1 and 162 = team 2, and prices lined up with Kalshi on the one upcoming match available. Its retrospective coverage: 7 of 30 finished Kalshi matches (23%), all 7 priced before start. LoL 181 and Valorant 611 follow the same pattern but are not yet checked live.
+  - `/account` keeps the quota on `subscriptions[current_subscription_id]` (`request_limit`, `request_count`, `plan`). The raw response includes the API key and email, so use only `parse_account()` output.
+  - Free plan: Pinnacle `has_live_odds = False`, so prices are pre-match only. No WebSocket.
+  - Coverage gap: OddsPapi lists far fewer CS2 fixtures than Kalshi has open events (see Full-day sweep), and only some of those have a Pinnacle line.
+  - Fixtures also carry `participant{1,2}ShortName` / `Abbr`, which could feed the alias table.
+- `ODDS_API_KEY`: The Odds API key. No esports coverage; keep it for tennis. Odds calls cost quota, so keep `min_refresh_s` (default 30s) well above the trader's 1s poll.
+- `KALSHI_API_KEY` is the API key ID, plus `KALSHI_PRIVATE_KEY_PATH` (PEM file) or `KALSHI_PRIVATE_KEY` (PEM text). Only portfolio endpoints and the WebSocket need them. REST market data is public.
+- Signing is `base64(RSA-PSS-SHA256(timestamp_ms + METHOD + path))`. `path` includes `/trade-api/v2` (or `/trade-api/ws/v2`) and excludes the query string.
+
+Live wiring: `KalshiRestClient.esports_events()` + `SharpEvent.from_market()` → `EventResolver.resolve()` → `.kalshi_markets()` gives linked markets for `PaperTrader`. Kalshi's per-side label is `yes_sub_title`.
+
+Live Kalshi formats (checked against the public API, Nov 2026):
+- The order book sits under `orderbook_fp`, as `yes_dollars` / `no_dollars` = `[["0.4100", "994.10"], ...]`. Prices are dollar strings and sizes are fractional strings, floored to whole contracts. Legacy `orderbook` and cent arrays are still parsed.
+- Markets carry `occurrence_datetime`, used as the event time. It ran 1-4h off OddsPapi start times in live checks, so trading windows and cutoffs use OddsPapi's `startTime`. Positions and balance may come as `*_fp` / `*_dollars`, and both forms are handled. The portfolio shapes are not yet checked live.
+- Match-winner series are `KXLOLGAME`, `KXCS2GAME`, `KXCSGOGAME`, `KXDOTA2GAME`, `KXVALORANTGAME` (`games.KALSHI_SERIES_GAMES`). `esports_events()` uses only these. Other `Esports`-tagged series (spreads, first dragon, MVP, total maps) have two-way events with team names in the labels and must never be linked to a moneyline.
+- Esports series are detected by Kalshi's `Esports` tag. Never use ticker substrings: they matched `KXUNDOTARIFFVOTE` as Dota.
+
 Kalshi orderbook gotcha: the API returns bids only. YES asks come from NO bids: `yes_ask = (100 - no_bid) / 100` (`yes_asks_from_no_bids`).
+
+## Live loop (live.py, `paper_trader.py --live`)
+
+Two speeds, so a tiny OddsPapi budget can drive a fast Kalshi loop:
+- **Sharp check** every `--sharp-interval` (default 450s = 7.5 min). `BudgetedOddsClient` runs these steps in order:
+  1. Check quota via unmetered `/account`. Below `--min-quota` (10), the feed halts for the session and logs a warning.
+  2. Retarget: refresh Kalshi esports events (free, at most every 10 min) and OddsPapi fixtures (cached 1h, about 1 request per game per session). Link them by name and start time, and keep matches starting within `--window-hours` (2) or started under 3h ago.
+  3. Make one `/odds-by-tournaments` call for only the targeted tournaments. Devigged fair probabilities are cached in memory.
+- **Kalshi loop** every `--kalshi-poll` (1.5s). PaperTrader reads linked order books against the cached fair values. Latency simulation and post-latency re-sizing are unchanged.
+
+Guardrails:
+- `--max-sharp-requests` (default 12) is a hard per-session cap enforced inside `OddsPapiClient`, so every billed call counts.
+- `QuotaExhausted` (a `SourceExhausted`) halts the feed.
+- Fair values older than 2 × interval are never traded. A halted or failing feed stops new trades within about 15 min instead of trading stale lines.
+- No in-window matches means no odds call: only the free quota check runs.
+
+Budget: a 1h CS2 session is 1 fixtures request + 8 odds requests ≈ 9. That is about the free tier's daily allowance (250 a month, ~8 a day). More games add a fixtures request each, plus odds calls when targeted matches span more than 3 tournaments. The free plan has no Pinnacle in-play odds, so in-play matches usually come back unpriced.
+
+Trades usually settle after the session ends. Run `paper_trader.py --settle-live` later: it settles each open trade from its own Kalshi market `result` (yes/no) and leaves unresolved or voided markets open.
+
+## Full-day sweep (sweep.py)
+
+Assumes Pinnacle moves slowly, so only Kalshi is polled quickly.
+- **Fixtures** (`/fixtures`, 1 request per game) refresh every `--fixtures-hours` (6), about 4 requests a day for CS2. Fixtures with `hasOdds=false` are kept, because lower-tier lines post late.
+- **Prices** come from `/historical-odds`, which costs no quota (confirmed: request count unchanged across a call). A pass runs every `--reprice-minutes` (60). It reads up to 3 books per call with about 5s between calls, and stops reading a fixture once Pinnacle prices it. Book slugs must be exact (`bovada.lv`, `betonline.ag`): one bad slug makes the whole call return 400.
+- **Fallback** (`combine_lines`): with no Pinnacle line, devig each other book separately and take the median, marked `sharp_source="fallback"`, `sharp_book="fallback:a+b"`. It needs 2+ books within 8 points of each other, otherwise no price.
+- **Re-check**: a signal against the cached price triggers a fresh free read. The trade happens only if the edge still clears `--min-edge` (skips `recheck_*`). If the re-check fails, there is no trade.
+- **Start cutoff**: a match stops trading 60s before its listed start. Pre-match prices against an in-play Kalshi book look like huge false edges, so never remove this. Unknown start time means not tradable.
+- **Grading**: `sweep.py --grade` settles from Kalshi results and reports all / pinnacle / fallback. Fills on one match are correlated, so count matches, not trades. Keep Pinnacle and fallback results separate: fallback prices are soft books, not sharp ones.
+- **Stopping**: `pkill -f "sweep.py --games"`. Don't match on `bin/python`: on macOS that only hits the `caffeinate` wrapper and leaves the Python process running.
+- **Restarting**: use `--resume RUN_ID` when a run has open trades. A fresh run forgets them, so exposure caps would reset and positions could double.
+- **Coverage limit**: a match OddsPapi doesn't list can't be priced by any book. Nov 2026: 41 Kalshi CS2 matches dated Nov 4 against 15 OddsPapi fixtures in 30h. Retrospective check (40h, Nov 2026): 39 of 124 finished Kalshi CS2 matches (31%) had an OddsPapi fixture; of 25 sampled, 9 had a Pinnacle price before start, 8 had 2+ other books, 5 one book, 3 none. So timing is not the main gap: most Kalshi matches never appear on OddsPapi. Some lines also post only 0.2-3h before start. OddiWire (ODDIN.GG feed, demo key) checked Nov 5 2026, about 01:15 UTC: 0 CS2 matches at any tier, 4 Dota 2, 1 LoL, so it was not integrated. It is an odds supplier's model price rather than a sharp book, and its terms don't mention licensing of the ODDIN data.
+
+## Dashboard (dashboard.py)
+
+- Run `.venv/bin/streamlit run dashboard.py`. The sidebar picks any `*.db` in the folder, scopes runs (All / Latest / Pick), and has an auto-refresh toggle.
+- **Kalshi vs books** tab (first): latest price for every linked upcoming side from `market_quotes`, with Kalshi and the books on one scale (implied chance, plus odds), gap, edge after fees, verdict, and each book's raw odds. `sweep.py` and `--live` write it from `PaperTrader.on_quote`. A process started before this table existed has to be restarted to fill it. It keeps only the latest row per ticker, no history.
+- **Performance** tab shows results by price source once fallback trades exist. The Trades tab has source and book columns.
+- **Live feed** tab: last sharp fetch time and age, OddsPapi quota left, next check, halt reason, linked markets, and matches in window (from `feed_status`). Also active matched markets and unlinked in-window sharp matches with reason codes, from the latest live matcher scan. A warning shows if status is more than 2 min old (loop not running).
+- **Run simulation** calls `paper_trader.main()` in-process against the selected DB.
+- **Coverage scan** appears only when `ODDSPAPI_API_KEY` is set at launch. It spends OddsPapi quota, so it is gated behind a checkbox. Kalshi calls are free.
+- The cumulative P&L x-axis defaults to settled-trade order. Simulated runs overlap in wall time, so fill time is only meaningful for live runs.
+- Data is cached per DB file mtime, so new trades or scans show on the next rerun.
+- Tests use `streamlit.testing.v1.AppTest` (`tests/test_dashboard.py`). Keep the dashboard importable headless: no blocking calls at import, and every external call behind a button.
+
+## Copy trading (copytrader.py)
+
+Kalshi's public trades have no trader ids, and its leaderboard and profiles are login-only (checked Nov 2026). Polymarket
+fills are public per wallet, so discovery runs on Polymarket and execution is paper-simulated on Kalshi.
+
+Polymarket data (all free, no key; checked live Nov 2026):
+- Gamma `/events?series_id=` (cs2 10310, lol 10311, dota2 10309, valorant 10369). `limit` caps at 100, page by `offset`.
+  The match-winner market has `sportsMarketType == "moneyline"`; map and totals markets are ignored. After close,
+  `outcomePrices` `["1","0"]` gives the winner and `["0.5","0.5"]` means voided (excluded). The open list also holds
+  stale events from months ago, so filter by `gameStartTime`.
+- Data API **v2** `/v2/trades?condition=` (v1 returns 410). Cursor-only paging, 1000 a page, up to 20 condition ids,
+  filters re-sent every page. `taker_only=false` adds maker rows; rows don't say which side was the maker. Fills
+  after the result is known trade at 0.99+.
+- CS2 alone has ~900 matches a month over $5k volume. 30 days of all four games is a few million fills.
+
+Scoring (`trader_scoring.py`) measures what a follower would earn, not what the leader earned:
+- Each leader BUY is copied at the first fill on that market at or after `ts + delay_s` (default 60s), plus 1c
+  slippage, rounded up to the cent, with Kalshi taker fees, then held to resolution. Leader exits are ignored, so
+  scalpers whose edge is in selling score badly, which is intended. Buys priced outside 0.05–0.95 are skipped.
+- Fills on one match are correlated: returns are dollar-weighted within a (wallet, match), then every match weighs the
+  same. Count matches, not fills.
+- Qualification uses only the earliest 70% of matches (train): 20+ matches, t ≥ 1.5, still positive without the 3
+  best matches, no match over 35% of gross profits, both teams bought in at most 25% of matches. Then the latest 30%
+  (test) needs 5+ matches with a positive mean. Thousands of wallets are screened, so the train table alone always
+  shows lucky wallets. Never loosen these filters to get a leader.
+- `copy_edge` = all-sample mean × n / (n + 30). Only qualified wallets get one, and only they are followed.
+- `rank` prints a decay curve (copy return at 0/30/60/120/300s). An edge that falls off before your real lag isn't
+  copyable.
+
+Follow loop:
+- Polls fills on open in-window Polymarket matches every `--poll` (15s), paging back only to the newest fill seen
+  minus 120s. Leader buys made before warm-up ends are not copied. Measured lag (Nov 7 2026): median 9-10s, max 17s.
+  The Data API's own ingestion lag is ~2s (`/v2/status`).
+- **CDN cache:** `/v2/trades` responses are CloudFront-cached up to 300s per URL. A fixed poll URL served the same
+  page for 5 minutes. `trades_since` varies `end` (ignored on condition queries) to force a miss, with 200-row pages
+  (uncached 1000-row pages timed out at 30s). Never drop either.
+- **Clock:** fill timestamps are server time. After a Mac sleep the local clock was 63 min off, so the feed uses
+  `Date + Age` from responses (`server_offset_s`). Cached responses keep the origin `Date`, so `Age` must be added.
+- Fair value = (1 + copy_edge) × cost of buying at the latest Polymarket price. So Kalshi trades only when it is at
+  least `--min-edge` cheaper than following on Polymarket would be. Signals last `--ttl` (300s). Opposite-side buys
+  by two leaders on one match cancel both.
+- Only the copied side's Kalshi market is exposed to PaperTrader. A two-outcome SharpMarket also gives the other side
+  a fair value of 1 - q, so exposing both could buy the side the leader faded.
+- `copy_signals` logs every leader buy with `lag_s` (seen minus fill time). If real lag runs above the `rank` delay,
+  re-rank at the real lag.
+- Linking (Nov 7 2026): 37 of 46 upcoming Polymarket esports matches linked to Kalshi at score 100. The rest weren't
+  on Kalshi.
+- Fees on the Polymarket global side are not modelled. Each venue's paper leg pays its own taker fee.
+- `follow` caps each wallet's edge at `--max-edge` (0.10) for sizing.
+
+Polymarket US (`polymarket_us.py`; public, no key, `https://gateway.polymarket.us`; checked live Nov 7 2026):
+- A separate CFTC-regulated venue. Leaders trade on the global exchange, so this is a second paper execution venue.
+  League slugs `cs2`, `lol`, `dota2`; no Valorant. 111 open esports match-winner markets, books mostly $25-30k deep,
+  but low traded volume ($716 on one match vs millions on global).
+- Match-winner: `sportsMarketType == "esports_match_winner"`, one instrument, `long: true` = first team. Tickers
+  are `PMUS:<market slug>:<0|1>`. `/settlement` returns `{"settlement": 1}` once long wins; an error while open.
+- Taker fee `theta × C × p × (1 - p)`, theta 0.095 below $10k trailing 30-day taker volume (from Nov 6 2026), 0.0695
+  in an account's first 7 days. Higher than Kalshi's 0.07. `--polyus-fee` sets it.
+- Rate limit is documented as 25 req/s, but `/book` answered 429 (Retry-After 10s) at ~2-4 req/s. Books are cached
+  3s per market (both sides share one fetch), and a 429 pauses book reads instead of sleeping in the loop.
+- Linking global → US: 23 of 34 non-Valorant upcoming matches. The rest weren't listed on US.
+
+Results so far (30 days, 1,259 matches, 3.56M fills, `rank` at 60s): 32 of 5,352 eligible wallets qualify, with
+ranked edges of 15-43%. **The out-of-sample check fails**: the 68 wallets that pass the train filters average -6.4% on
+test matches (47% positive), vs -9.0% (34%) for the field. Copying every buy loses 5.2% dollar-weighted (fees +
+slippage), so there's no broad pricing bias. Stricter variants (t ≥ 2.5, CLV > 0, pre-match only, low in-play) select
+1-22 wallets and none show a reliable positive test return. Treat `qualified` as unproven until forward paper results
+or a longer history say otherwise. `rank` prints this check every run.
+
+90 days (Aug 10 - Nov 7 2026, 4,352 matches, 11.3M fills, 9.07M copyable buys; backfill ~5h, `rank` ~8 min / 4.4 GB):
+45 qualify. The walk-forward (`rank` prints it; select on all earlier matches, copy the next period) settles the question
+for taker copying at 60s:
+- Picked wallets beat the field by ~12.5 points in every fold (3 and 6 folds, min_matches 10 or 20). Selection is real.
+- But the field loses ~8-10% **before** costs (buyers pay the spread to makers), so beating it isn't profit. Picked
+  wallets earn about +2% before costs (range -0.2% to +5%) and -0.6% to -1.1% after Kalshi fee + 1c slippage.
+- The edge shrinks over time: 6-fold net returns +2.7%, +5.7%, -2.2%, +1.4%, -4.8%, -9.3% (last two t ≈ -2.4, -2.9).
+- Conclusion: copying as a taker is not profitable. Only cheaper execution (maker orders) could close a ~3-5 point
+  cost gap, against a ~2% gross edge. Don't follow `qualified` wallets with real money on these results.
+- Gamma `/events` returns 422 past offset 2000; `iter_events` restarts with `start_date_max` and dedupes ids.
+
+Tennis (`backfill --games atp wta --db copytrade_tennis.db`; Gamma series atp 10365, wta 10366, same `moneyline`
+shape; `TENNIS_SERIES`). Keep it in its own DB, because `rank` scores every stored game together. `follow` is
+esports-only (no Kalshi tennis linking). 90 days (Aug 10 - Nov 8 2026): 5,822 matches, 9.9M fills, backfill ~9h,
+9 GB DB. 21 qualify, but tennis is worse than esports:
+- Copying every buy loses 4.8% dollar-weighted. The field loses ~8% before costs, ~12% after.
+- Picked wallets beat the field by ~9-10 points per fold, but they are negative **before** costs: about -1.3% to -2.3%
+  on average (3 and 6 folds), and -2.2% to -3.5% after. Only 2 of 6 folds are positive, and none is significant.
+- Conclusion: no copyable edge in Polymarket tennis, even before fees.
+
+What the profitable esports wallets actually do (90d; scripts in `research/`, each takes a scratch dir holding the
+parquet files `load.py` writes):
+- Maker vs taker: Data API rows don't label it, but within a transaction the taker is the largest row (259/259
+  matched `taker_only=true`). True P&L = cash flows + final position × payout; markets net to ~0 (median exactly 0).
+- The biggest winners ($1-4.5M) are a few whales with t < 1: big bets, not demonstrable skill.
+- Share of wallets (30+ matches) with t > 2 (chance ≈ 2%): resolution snipers (buying/bidding 0.95+) 65% but ~0.2%
+  ROI; in-play makers 11%; in-play mixed 6%; in-play takers 3%; every pre-match group 1-2.5% (no skill).
+- Top in-play takers (t > 2, 100+ matches) trade right after the price moves (+1.9c their way in the prior 60s) and
+  the price keeps going +0.7c within 5s, +1.0c by 60s. The average in-play taker gets ~0 after the fill. So their
+  edge is reacting to game events seconds before the crowd: speed, which a 10s+ copy can't capture.
+- Unconditional prices are calibrated: the pre-match close and in-play 5-min snapshots are within ~1-2% of the
+  result rate in every bucket (mild longshot overpricing in-play). No static rule (favourites, longshots, close)
+  beats a 1c spread plus Kalshi fees; "first touch of an in-play favourite in 0.5-0.8" loses 3-5%.
+- Kalshi `/markets/trades` is public with `taker_side` and timestamps. Kalshi esports volume is small (hundreds to
+  ~20k contracts a match).
+
+Kalshi vs Polymarket lag backtest (`research/kevents.py`, `ktrades.py`, `lag.py`, `bands.py`, `jumps.py`; Nov 9 2026):
+- Settled Kalshi events (`status=settled`; `parse_event` drops non-active markets, so the script builds `KalshiEvent`s
+  itself) linked to 2,843 of 4,352 Polymarket matches, winners agreeing on 99.9%. 6.24M Kalshi prints (~360M contracts).
+- Each print is an ask someone hit (taker NO on team i = buying the other team at 1 - yes_price). Fair = last Polymarket
+  taker print `lat` seconds earlier; held to resolution with Kalshi taker fee, capped at 100 contracts a print,
+  dollar-weighted (equal-weighting matches is dominated by tiny matches and flips the sign).
+- Kalshi doesn't lag on big moves: after a 5c+ Polymarket jump, the first Kalshi print has already moved ~105% of it.
+- In-play prints 0-4% below Polymarket do pay: at 2s, +2.4% (0-2% band, t 2.5) and +6.8% (2-4%, t 3.9), positive in
+  both halves; at 15s, +2.1% / +3.5%. Bigger gaps (>6%) earn ~0 or lose: Kalshi is right and Polymarket is stale.
+  Buying at or above Polymarket loses 4.3%. Pre-match samples are too small to call.
+- Caveat: prints are asks *someone already took*, so returns may include that taker's own information. It needs a
+  forward paper test against live Kalshi books before it counts. Capacity: ~$6M of capped in-play prints in the
+  0-4% bands over 90 days, all of it competed for.
+- Timestamps: `astype("int64")` on microsecond datetimes is not nanoseconds. Convert with
+  `(dt - pd.Timestamp(0)) / pd.Timedelta(seconds=1)`.
+
+Per-map version of the lag backtest (`research/maps_collect.py`, `research/maps_lag.py`; Nov 12 2026):
+- Kalshi map-winner series: `KXCS2MAP` (older `KXCSGOMAP`; `KXCS2MAPWINNER` is empty), `KXDOTA2MAP`, `KXLOLMAP`
+  ("Game N"), `KXVALORANTMAP`. The event ticker is the match code plus `-N` (`KXCS2GAME-26NOV112330VITFURIA` ->
+  `KXCS2MAP-26NOV112330VITFURIA-2`), and the markets keep the match market's team suffix, so linking is exact.
+  Polymarket map markets are `child_moneyline` inside the match's Gamma event, `groupItemTitle` "Map N Winner" /
+  "Game N Winner". They sometimes list the teams in the other order (`flip`). Valorant maps are thin on Kalshi.
+- 30 days (Oct 8 - Nov 7): 1,150 linked matches -> 2,144 maps, winners agreeing on 99.3%. 1.26M Kalshi map prints and
+  1.1M Polymarket map taker fills, about 55 min to collect (`iter_trades(taker_only=True)` halves the rows). The
+  match version ran on the same 1,027 matches.
+- **Per map is not better.** In-play, 1-4% edge, sides >= 35% (the live rules), Polymarket 5s old: map +0.7%
+  (t 0.41, 913 matches, $673k) vs match +2.2% (t 1.06, 949 matches, $934k). At 2s the map bands were -1.6% / +0.9% /
+  +3.9% against match +3.3% / +4.8% / +2.8%. At 15s map was negative in every band. Maps also have about 2/3 of
+  the match markets' capped volume. No live map version was built.
+- In this 30-day window even the match version is only t ~1, weaker than the 90-day figures. Underdogs (<35%) were
+  *positive* here (match +13%, t 1.1; map +6.6%), unlike the 90-day backtest (-3.9%) and the live data. Noise either
+  way: the underdog rule rests on the live every-ask result and the 90-day backtest, not on this window.
+
+Same-match hedging / arbitrage (Nov 12 2026, server `lag_quotes`, 2.3 days, 140 matches, both sides of each match per
+tick):
+- **Kalshi only, both teams at once:** YES(A) + YES(B) asks sum under $1 often (16,687 ticks on 97 matches, as low as
+  $0.96). After taker fees only 39 ticks on 11 matches stay under $1, at 0.03-1.5c a pair on 1-37 contracts, and
+  Kalshi's per-order round-up to the cent removes even that. Not tradeable.
+- **Cross-venue (team A on Kalshi + team B on Polymarket):** Polymarket esports markets now carry taker fees
+  (`feeType` `sports_fees_v2`, `feeSchedule` rate 0.03, `takerOnly`; the exact formula isn't in the market data, so
+  it was bounded at 0.03 × min(p, 1 - p)). With Kalshi rounding and gaps that lasted 2+ ticks, the trade taken on the
+  2nd tick, and at most 100 contracts: about 730 profitable episodes on ~100 matches, a median 0.44c a pair and
+  $0.12 an episode, median 10s long, 78% in-play. That's ~$160/day as an *upper bound*: Polymarket depth isn't logged,
+  and it assumes both legs fill at once.
+- Concentration: 3 matches were $152 of the $362. The biggest, BORRACHEIROS vs your end (CS2, Nov 11), showed a 16c
+  pre-match gap for 20 min, and Kalshi then settled it **`scalar`** (cancelled or forfeited). Venues settle voids by
+  their own rules, so a "guaranteed" cross-venue pair can lose on both legs. Wide books (e.g. Dota 2 at 83/94c on
+  both venues) produce phantom gaps.
+- Practical blockers: Polymarket global isn't available to US persons. The US venue is Polymarket US, with a higher
+  fee (θ 0.095) and separate, thinner books that have never been logged. Two-venue legging risk, and capital split
+  across venues.
+- Hedging later (buy A cheap, buy B later so the pair costs < $1) isn't extra edge. Its EV is the sum of the two
+  legs' EVs; it only changes variance. Live two-sided pairs both locked gains (pair < $1) and losses (pair > $1).
+
+## Lag paper test (lagtrader.py)
+
+Forward test of the backtest above, against every ask rather than only the ones someone took.
+- `python lagtrader.py --seconds 3600` (writes `lag_trades.db`), later `--grade` (settles, then scores fills and
+  every logged quote), or `--settle`. Free and read-only on both venues.
+- `LagFeed` is both PaperTrader clients. Every `refresh_s` (300s) it links `PolymarketClient.upcoming` matches to open
+  Kalshi match-winner events with `EventResolver`. Each tick (`--poll` 1.5s) it makes one Polymarket `POST /books`
+  (CLOB, no CDN cache, ~0.3s) and one Kalshi `/markets/orderbooks` call.
+- Kalshi `/markets/orderbooks` takes at most 100 tickers, passed as a **repeated** `tickers` param (a list in
+  `requests`). A comma-joined value is read as one ticker (returns 1 book, or 400). `get_orderbooks` chunks by 100.
+  Batched books serve the scan for 0.5s; the post-latency re-read fetches that one book fresh.
+- Fair = outcome 0's CLOB mid (else 1 - outcome 1's), only when the spread ≤ `--max-spread` (0.04) and the price is
+  inside 0.03-0.97. A failed Polymarket poll means no fair values that tick, so no trades. `/books` levels aren't
+  relied on for order (bids come ascending, asks descending); best = max bid / min ask.
+- Trades when the edge is in [`--min-edge` 0.01, `--max-edge` 0.04], in-play only (`--pre-match` to widen).
+  `TraderConfig.max_edge` skips as `above_max_edge`. Bigger gaps lost in the backtest.
+- **Since Nov 12 2026 04:01 UTC** (session `e4a1996a` on) it also skips sides Polymarket rates under
+  `--min-side-fair` (`MIN_SIDE_FAIR` 0.35), counted as `below_min_fair` (`TraderConfig.min_fair`). See Underdogs under
+  Lag replay. Compare results before and after that time separately. The dashboard's "would buy" and stretches
+  (`tradable_quotes`) apply the same floor and show "Underdog (skipped)". Quotes are still logged for every side.
+- `lag_quotes` is written by the feed (`LagFeed(recorder=LagQuoteLog.record)`), not by PaperTrader. Every tick it
+  logs **every linked side**: pre-match matches starting within `ahead_s` (2h), and wide or decided Polymarket books
+  too, all unfiltered, so `lag_replay.py` can test other rules. Columns:
+  - Polymarket: raw mid fair, this side's own bid / ask / spread, book age, and last trade.
+  - Kalshi: ask, size at the ask, contracts within 2c of the ask (`ask_size_2c`), bid, size at the bid.
+  - Also the edge vs mid, `start_ts`, and names.
+  Trading still uses only in-play sides with spread ≤ `max_spread`. Rows are flushed every 500, about 15-30s.
+  `grade_quotes` takes one 1-contract buy per ticker per minute by edge band. That's the unconditional test the
+  backtest couldn't do. Count matches, not quotes.
+- Polymarket `/books` `last_trade_price` is **market-wide**: both tokens report the same number, the last trade in
+  whichever direction. The feed orients it per side (last or 1 - last, whichever is nearer that side's mid). Rows
+  logged before that fix were corrected in place with the same rule.
+- Kalshi results are cached in `market_results` (`fetch_results`): final ones aren't refetched.
+
+## Always-on server (deploy/)
+
+The lag test runs on a small Ubuntu cloud server so it keeps logging with the laptop closed.
+- `deploy/deploy.sh user@host` covers the first install and every code update. It installs python3-venv, sqlite3
+  and rsync, creates an unprivileged `bot` user, and rsyncs the code to `/opt/tradingbot` (no `.db`, `.venv`,
+  `.git` or `research/`). It builds the venv and installs `deploy/lagtrader.service`.
+- The service runs `lagtrader.py --seconds 86400 --db /var/lib/tradingbot/lag_trades.db`: one session (run id) a
+  day, restarted by systemd after each day and after any crash (`Restart=always`, 30s). SIGTERM is turned into a
+  clean stop, so quotes are flushed and the run recorded.
+- `lagtrader-settle.timer` runs `lagtrader.py --settle` hourly, so the server's fills get their P&L without anyone
+  logging in.
+- `lagtrader-dashboard.service` runs Streamlit bound to **127.0.0.1:8501 only**, with
+  `DASHBOARD_DB=/var/lib/tradingbot/lag_trades.db` and `DASHBOARD_READONLY=1` (hides Run simulation and Coverage
+  scan, which would write mock runs into the lag DB or spend OddsPapi quota). It's capped at `MemoryMax=900M` and
+  `Nice=10`, so the bot comes first. To view it, run `ssh -N -L 8501:127.0.0.1:8501 root@HOST`, then open
+  http://localhost:8501 (a local Streamlit on 8501 has to be stopped first). Nothing is exposed publicly. The
+  tunnel target must be `127.0.0.1`, not `localhost`: on the server `localhost` resolves to `::1` first, and
+  Streamlit listens on IPv4 only, so a `localhost` target gives "channel N: open failed: connect failed: Connection
+  refused" on every page load.
+- The Lag test tab loads **a recent window of one session** (Quotes: 30 min / 2h default / 4h), only
+  `LAG_VIEW_COLS`, read in 50k-row chunks, held in one shared `st.cache_resource` frame. Names and games are
+  worked out per market, not per row. Each of these was needed: a busy 10h session is ~780k quotes, and loading it
+  whole OOM-killed the dashboard over and over (one-shot `read_sql_query` peaked at 1.1 GB for a 211 MB frame;
+  `cache_data` copies frames on every read). 6 busy hours peaked at 783 MB against the 900 MB cap.
+  The default view is **Since current rules** (`SINCE_RULES`): P&L, positions and fills count only sessions that
+  started at or after `RULES_SINCE` (2026-11-12 04:00 UTC, when the underdog rule went live; label `RULES_LABEL`).
+  **When the live bot's rules change again, update `RULES_SINCE` / `RULES_LABEL` in dashboard.py** so the default
+  view resets with them. **All sessions** covers every session; older fills are marked by their market's last quote
+  (`latest_lag_quotes_df`). In both group views the board, stretches and chart are the current session.
+- The DB runs in **WAL mode** (`TradeDB` sets it; it persists) with a 30s busy timeout. Before that, a long dashboard
+  read held the lock past the 5s default and crashed the bot with `database is locked` (Nov 10 2026). Now readers
+  never block the writer, and `LagQuoteLog.flush` keeps rows and retries on `OperationalError` instead of crashing.
+- Ubuntu's daily `apt-daily-upgrade` restarts services after library updates (~07:00 UTC). Each restart is a clean
+  stop and a new short session; harmless.
+- `LagQuoteLog` flushes every 500 rows **or 15s**, so the dashboard trails the bot by at most ~15s.
+- **Heartbeat:** every 30s `LagFeed.beat` writes a `feed_status` row (source `lagtrader`), whether or not anything is
+  linked. For this source `linked_markets` = matches linked to Kalshi, `target_fixtures` = Polymarket matches in the
+  window, and `cached_markets` = linked matches in play. Overnight UTC there are often no linked matches, so no quotes
+  for an hour or more. The banner uses the heartbeat to say "Bot running ... no match linked right now" instead of
+  "isn't writing". It only warns when both the quotes and the heartbeat are stale (> 90s).
+- `deploy/merge_db.py SRC DST` merges another lag DB: new quote sessions (whole runs; existing ones are skipped),
+  plus paper_trades / runs / market_results (INSERT OR IGNORE). Columns are matched by name, and it's safe to rerun
+  and to run next to the live bot. Run it as `bot` on the server. The laptop sessions of Nov 9 (d824095a, 42555ffd,
+  e72f0a1e) were merged into the server DB this way.
+- `deploy/status.sh user@host`: service state, next settle, last log lines, quotes and fills per run, disk use.
+- `deploy/pull_db.sh user@host` takes a SQLite `.backup` snapshot into `/var/tmp`, gzips it and copies it to
+  `./lag_trades_server.db`. Then run `lag_replay.py --db lag_trades_server.db`. The dashboard's Lag test tab reads
+  whichever local DB has the newest lag quote, so a fresh pull shows up without picking it in the sidebar.
+- Live since Nov 9 2026 on Hetzner Cloud, Nuremberg: Ubuntu 26.04, Python 3.14, 1 vCPU, 2 GB RAM, 38 GB disk. The
+  full test suite passes on 3.14.
+  - `/tmp` is a 955 MB RAM disk there: never stage large files in it (pull_db uses `/var/tmp`).
+  - Latency from the server, about 30 ms to Kalshi (CDN edge) and 90 ms to the Polymarket CLOB, is better than the
+    laptop (110-220 ms / 270-630 ms). A US location isn't needed. Hetzner's US locations only sell the CPX line
+    (~$21/mo); EU CX23 is ~€6.
+- No credentials on the server: all market data is public. Size: ~640 quotes/min at ~280 bytes, about 260 MB/day,
+  so allow 25 GB+ of disk. The bot itself uses ~150 MB of RAM; run replays on the laptop after pulling the DB.
+- `lag_replay.Variant.max_fill_wait_s` (5s) skips fills whose next quote came after a logging gap (laptop sleep,
+  restarts). Without it a signal could "fill" hours later at a price nobody saw.
+
+## Shadow mode (shadow.py, `lagtrader.py --shadow`)
+
+A dry run of a real-money executor on the lag bot's signals. On the server since Nov 14 2026 06:41 UTC (session
+`2fb3b0b0`). **It sends nothing:** shadow.py has no network code, kalshi_client has no write endpoints, and
+`tests/test_shadow.py::test_nothing_can_send_an_order` enforces both. The read-only rule below still holds; going live
+would need a separate, opt-in executor module plus a deliberate change to that rule by the user.
+- Hook: `PaperTrader(on_execute=...)` is called for every signal when its order would arrive (after the simulated
+  latency), with the book re-read then. `ShadowExecutor.on_execute` decides independently of the paper bot.
+- Limits (`ShadowLimits`, flags `--shadow-*`): $150 bankroll, quarter Kelly, 1% min edge, $5 per order (fees
+  included), $20 per match (both teams together), $100 open, $20 daily loss stop (settled shadow P&L since 00:00
+  UTC). Also a stale-price guard (the Polymarket fair must be < 5s old) and a 10s per-market cooldown, so no double
+  orders. Blocked orders are logged with `block_reason`. Open positions are reloaded from `shadow_orders` on start, so
+  restarts don't reset the limits.
+- The request body is Kalshi **Create Order (V2)**, `POST /trade-api/v2/portfolio/events/orders` (checked against
+  docs.kalshi.com Nov 13 2026; the old `/portfolio/orders` writes return 410 `deprecated_v1_order_endpoint`). Buying
+  YES = `side: "bid"` on the market's single book, with `price` and `count` as dollar/fixed-point strings ("0.5800",
+  "6.00"), `time_in_force: "immediate_or_cancel"`, `self_trade_prevention_type: "taker_at_cross"` and
+  `cancel_order_on_pause: true`. A 201 means accepted, not filled: check `fill_count` / `remaining_count`.
+- Fill model: the IOC takes asks at or below the limit from the book read at arrival, up to the count; the rest is
+  cancelled. The Kalshi taker fee is rounded up per price level. Paper fills and shadow fills differ in size (the
+  shadow bankroll is small) and can differ in whether they fill.
+- Settlement: `lagtrader.py --settle` (and the hourly timer) also settles shadow orders from Kalshi results. The
+  dashboard's Lag test tab has a Shadow mode section: orders it would send, blocked reasons, fill rate, spend,
+  settled P&L, and the last 50 decisions.
+
+## Lag replay (lag_replay.py)
+
+Offline parameter search over `lag_quotes`, instead of extra live bots (they'd see the same prices).
+- `python lag_replay.py [--split 2026-11-16] [--grid default|extended|followup] [--min-train-matches 10] [--save trades.csv]`.
+- Execution mirrors the bot: a signal fills at the first logged quote of that market ≥ `latency_s` (1s) later, if
+  its ask is no worse than the signal's. The fill is capped by that quote's ask size and by the dollars committed at
+  signal time. It uses `engine.size_order` with per-order fee rounding. Each run id is its own $1,000 account. Cash
+  returns when a position closes: a converge sale, or the market's last quote for settled ones. Unresolved markets
+  stay open and are left out of the score.
+- `Variant` options:
+  - edge band and `max_spread`;
+  - `fair`: `mid` or `last`;
+  - `phase`: in-play, pre-match or all;
+  - sizing and entry: `kelly`/`topup` (the live bot: Kelly sizes the whole position, re-entries top it up) or
+    `flat`/`once` ($10, one entry per side per match);
+  - exit: `hold`, or `converge` (sell once the Kalshi bid reaches the Polymarket price seen at entry, else hold;
+    bid depth is ignored);
+  - `max_match_usd`;
+  - `hold_s` / `hold_tol`: only signal if the fair stayed within `hold_tol` (1c) for the last `hold_s` seconds,
+    with no logging gap over `max_fill_wait_s` in that window.
+- `default_grid()` is fixed in advance: 3 bands × 2 spreads × 2 sizing/entry × 2 exits = 24, plus `BOT` (the live
+  rules). `extended_grid()` adds fair × phase = 96. Old sessions have no `poly_last` or pre-match rows, so those
+  variants only see newer sessions.
+- Selection: split matches at `--split` (default the median start). Pick the best **train t-stat** (per-match
+  P&L) among variants with enough train matches, then report its test ROI, t and rank, beside the live bot's rules
+  and how many variants were positive in each half. A pick that doesn't hold up in test was luck. Don't change the
+  live bot's parameters on train results alone.
+- First run (Nov 9 2026, one 48-min session, 10 matches, 4 of 20 markets resolved): pipeline works, nothing to
+  conclude. Hold variants had no closed trades yet.
+- **Follow-up grid** (`--grid followup`, Nov 11 2026). The first 47 settled matches were −1.7% vs +2.0% expected,
+  and the analysis suggested three fixes:
+  - drop 3%+ gaps, which lost while 1-3% made money;
+  - cap dollars per match: one Dota 2 upset took $51 of top-ups on one side;
+  - `hold_s`: before fills, Polymarket had just jumped 2.5-4.3c toward the side bought, then reverted 1-8c.
+  The grid is band (1-4%, 1-3%) × `max_match_usd` (none, $25) × `hold_s` (0, 30s, Polymarket within 1c over the
+  window, with log coverage) = 8, on the bot's own sizing and exit. It splits at `FOLLOWUP_FROM` (2026-11-11) by
+  default, because those ideas came from the data before it: **only matches after that date test them.**
+  In-sample (78 matches before the split, 47 with trades), every effect was small and t ≈ 0. The bot's rules were
+  −0.8% and 1-3% was −0.4%. 1-3% + $25 cap + hold30s was best at +0.4% (33 matches). hold30s alone was *worse*
+  (−4.6%). So the per-fill and per-band contrasts in that analysis mostly don't survive full replay with sizing.
+  Don't change the live bot until the post-split test agrees. Replays of the whole server DB need ~1 GB of RAM:
+  run them on the laptop.
+- **Underdogs** (Nov 12 2026, 97 settled matches; live −2.2% vs +1.9% expected, t −0.69). Sides bought at a Polymarket
+  fair under 35% won far less often than priced, and it shows up in three places:
+  - live fills: they won 7% against 24% priced;
+  - every in-play ask at 1-4% edge: −24% (t −2.5, 91 matches), negative in both halves (before Nov 11 −18%, t −2.1;
+    after −30%, t −1.6);
+  - the 90-day backtest: <35% −3.9% (t −0.6), while 65-85% made +4.2% (t 2.6) and >85% +3.1% (t 3.6). So the
+    backtest's edge came from favourites.
+  This matches the earlier Polymarket finding of mild longshot overpricing in-play. A "discount" on an underdog is
+  usually Polymarket overrating it.
+  `Variant.min_side_fair` skips such sides. `BOT` now carries `min_side_fair=0.35` (the live rules from Nov 12), and
+  every grid also runs `BOT_BEFORE_NOV12` (the old rules) for comparison. In the replay (split Nov 11), skipping <35% took the bot's rules from
+  +0.1% / −1.9% (train / test) to +0.3% / +0.4%. That's a small dollar effect, because Kelly sizes cheap sides
+  small. Even without underdogs the strategy is about breakeven so far: the backtest's +2-7% isn't showing up yet.
+- Dashboard: `DASHBOARD_DB=lag_trades.db .venv/bin/streamlit run dashboard.py` (or pick the DB in the sidebar).
+  A **Lag test** tab appears first whenever the DB has `lag_quotes`. It shows:
+  - running/stopped status, from the last quote's age;
+  - a live board of the latest quote per linked market, with a status: would buy / no edge / gap too big /
+    Polymarket too wide / pre-match (logged only);
+  - "Trades it would have taken": `opportunity_episodes` over `tradable_quotes` (in-play, Polymarket spread ≤ 4c,
+    as the bot trades), stretches where an ask stayed inside the edge band, with whether the bot actually filled each;
+  - a per-market price chart (Polymarket mid, Kalshi ask/bid, the buy-below line, fills);
+  - a **Fetch results from Kalshi** button that runs `grade_quotes`.
+  The tab always shows: if the sidebar DB has no `lag_quotes` it reads `lag_trades.db` (or another DB that has
+  them) and says so. Game comes from the ticker's series prefix (`game_of`). A Games filter applies to every table.
+  Further parts:
+  - "Trading now" line and a By game table: live matches, quotes, stretches, fills, cost, expected / marked /
+    realized P&L.
+  - P&L monitor (`mark_positions`), each fill three ways: expected at fill (edge × cost), marked (real P&L if
+    settled, else contracts × latest Polymarket fair − cost), and if sold now (latest Kalshi bid less the taker fee).
+    A **Settle finished matches** button runs `settle_live_trades`. Chart times are UTC to match the tables.
+  Min/max edge inputs there only change what the tab counts, not the running bot. Sessions started before
+  `match_title` / `side` were logged show ticker parts instead of names.
+- First live check (Nov 9 2026, 3 min): 11 of 30 Polymarket matches linked, 1,910 quotes, no feed errors. Kalshi sat
+  about 1c above the Polymarket mid; 2% of quotes were in the 0-4% band. Quarter-Kelly on a 1-4% edge sizes $0.30-3
+  a trade, so Kalshi's per-order fee rounding matters (it's in each fill's edge).
 
 ## Math conventions (engine.py)
 
@@ -75,7 +545,7 @@ Kalshi orderbook gotcha: the API returns bids only. YES asks come from NO bids: 
 - **Devig**: `fair_i = (1/d_i) / sum(1/d_j)`.
 - **Fee**: `ceil(0.07 * C * P * (1-P))` to the cent, per fill. Sizing uses the unrounded per-contract fee. Then the final order is re-checked with rounded fees (`reason="fee_rounding"`).
 - **Edge** = `fair / (price + fee_per_contract) - 1`, i.e. EV per dollar. `min_edge=0.04` means +4% EV after fees.
-- **Kelly**: `f* = (q - c) / (1 - c)`, scaled by `kelly_multiplier=0.25`.
+- **Kelly**: `f* = (q - c) / (1 - c)`, scaled by `kelly_multiplier=0.25`. It sizes the whole position in a market, not each order: `size_order(..., existing_cost=)` nets off what is already open there.
 - **Sizing** (`size_order`): walk asks from cheapest up. Skip levels priced above the `min_edge` limit. Cap cumulative spend at quarter Kelly *at each level's cost*, then at `min(max_stake, bankroll)` including rounded fees. `SizingResult.reason` names the binding limit.
 
 ## Rules
