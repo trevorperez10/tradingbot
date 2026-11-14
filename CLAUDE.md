@@ -322,6 +322,36 @@ Per-map version of the lag backtest (`research/maps_collect.py`, `research/maps_
   *positive* here (match +13%, t 1.1; map +6.6%), unlike the 90-day backtest (-3.9%) and the live data. Noise either
   way: the underdog rule rests on the live every-ask result and the 90-day backtest, not on this window.
 
+Tennis version of the lag backtest (`research/sport_links.py`, `research/ktrades_par.py`, then `lag.py` / `bands.py`
+unchanged; Nov 14 2026):
+- Kalshi tennis match-winner series: `KXATPMATCH`, `KXWTAMATCH`, `KXATPCHALLENGERMATCH`, `KXWTACHALLENGERMATCH`
+  (`KXITFMATCH` / `KXITFWMATCH` have no Polymarket counterpart; `KXATPGAME` / `KXWTAGAME` are empty). Labels are full
+  player names, so the default matcher links them: 3,399 of 5,822 Polymarket matches (Aug 10 - Nov 8), winners
+  agreeing on 100%.
+- `sport_links.py` compares each Polymarket match only with Kalshi events within the resolver's 12h window (bisect).
+  Comparing every pair (5.8k x 16k) was 100M+ fuzzy scores and hours; the windowed version takes 15s, same links.
+- Kalshi tennis is ~10x busier than esports: ~5k prints a market. `ktrades_par.py` fetches with threads and saves
+  chunks (resumable); 6 threads drew many 429s, rerun with 1-2 threads to fill the gaps.
+- **No lag edge in tennis.** First pass (4,486 of 6,798 markets, 2,789 in-play matches, prints capped at 100, 2s
+  latency): in-play 0-2% +0.1% (t 0.2), 2-4% -3.6% (t -3.0), and bigger gaps lose more (to -24%). Kalshi is right
+  and Polymarket is stale: tennis points move prices faster than the 30s Polymarket median. The live rules
+  (1-4%, fair >= 35%) give +0.7% (t 0.65).
+- **But in-play favourites win more than priced, whatever the gap.** Every Kalshi print on a side Polymarket rates
+  65%+ returned +4-5% after fees in every edge band, including when Kalshi was 4%+ *dearer* than Polymarket
+  (t 5-8, both halves positive); 35-65% -6.9%, under 35% -35%. So it is a favourite-longshot pattern, not lag, and
+  the esports backtest's "edge came from favourites" may be the same thing. Caveat as before: prints are asks
+  someone took, which can carry the taker's information (buying the favourite right after a point). It needs a
+  forward every-ask test on live Kalshi tennis books before it counts.
+
+Capacity (`research/capacity.py`, Nov 14 2026; live rules since Nov 12, 2.6 days, 131 matches): caps scale with the
+bankroll (5% per order and per market). `lag_replay.Variant(consume=True)` keeps contracts taken at an ask gone while
+that ask is unchanged; without it a large bankroll refills from the same visible contracts every tick and overstates
+volume up to 2x. `depth="2c"` adds the contracts within 2c of the best ask at ask + 2c. Deployed per day (2c,
+consumed): $1.1k at a $1k bankroll, $1.8k at $2k, $3.5k at $5k, $5.4k at $10k, $8.8k at $25k. Turnover falls from 1.1x
+to 0.35x a day, so the books, not the bankroll, cap it around $5-10k. Replay ROI was ~+5% against a ~2.2% expected
+edge at fill; plan on the expected edge (about $24/day at $1k, ~$120/day at $10k), and the replay can't see other
+bots competing for the same asks.
+
 Same-match hedging / arbitrage (Nov 12 2026, server `lag_quotes`, 2.3 days, 140 matches, both sides of each match per
 tick):
 - **Kalshi only, both teams at once:** YES(A) + YES(B) asks sum under $1 often (16,687 ticks on 97 matches, as low as

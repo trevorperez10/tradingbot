@@ -69,6 +69,11 @@ class Variant:
     max_stake: float = 50.0
     max_ticker_usd: float = 50.0
     min_fair: float = 0.03
+    depth: str = "top"               # "top": only the best ask's size | "2c": plus the contracts within 2c of it,
+                                     # priced at ask + 2c (the worst price in that band; conservative)
+    consume: bool = False            # True: contracts we took at an ask stay gone for later fills while that ask
+                                     # is unchanged. Paper fills don't touch the real book, so without this a large
+                                     # bankroll would refill from the same contracts every tick (capacity studies)
 
 
 BOT = Variant(min_side_fair=0.35)                 # the live bot's rules (lagtrader.py defaults) from Nov 12 2026
@@ -150,6 +155,8 @@ class _Book:
         self.fair = (fair if fair is not None else g["fair_prob"]).to_numpy(float)
         self.ask = g["kalshi_ask"].to_numpy(float)
         self.size = g["ask_size"].fillna(0).to_numpy(float)
+        s2 = g["ask_size_2c"] if "ask_size_2c" in g else pd.Series(np.nan, index=g.index)
+        self.size2c = s2.fillna(g["ask_size"]).fillna(0).to_numpy(float)
         self.bid = g["kalshi_bid"].to_numpy(float)
         self.last_ts = float(self.ts[-1])
 
@@ -183,6 +190,18 @@ def _sizing(v: Variant, room: float) -> SizingConfig:
     raise ValueError(f"unknown sizing {v.sizing!r}")
 
 
+def _levels(v: Variant, ask: float, size: float, size2c: float, taken: float = 0.0) -> list[BookLevel]:
+    """The asks a fill may take: the best level, plus (depth "2c") the rest of the 2c band at ask + 2c, less
+    `taken` contracts already used at this ask (cheapest first)."""
+    top = max(size - taken, 0.0)
+    extra = max(size2c - size, 0.0) if v.depth == "2c" else 0.0
+    extra = max(extra - max(taken - size, 0.0), 0.0)
+    out = [BookLevel(ask, int(top))] if top >= 1 else []
+    if extra >= 1:
+        out.append(BookLevel(round(min(ask + 0.02, 0.99), 2), int(extra)))
+    return out
+
+
 def simulate_run(q: pd.DataFrame, results: dict[str, str | None], v: Variant) -> list[dict]:
     """One session's quotes under variant `v`. Returns one dict per entry (TRADE_COLS)."""
     q = q.sort_values("ts", kind="stable")
@@ -193,6 +212,7 @@ def simulate_run(q: pd.DataFrame, results: dict[str, str | None], v: Variant) ->
     entered: set[str] = set()
     pending: list[tuple[float, int, str, str, float, float]] = []   # (ts, seq, ticker, event, cost, cash back)
     seq = itertools.count()
+    taken: dict[str, tuple[float, float]] = {}                      # ticker -> (ask we took at, contracts taken)
     out = []
     for r in candidates(q, v).itertuples(index=False):
         while pending and pending[0][0] <= r.ts:          # positions closed by now hand their cash back
@@ -211,19 +231,42 @@ def simulate_run(q: pd.DataFrame, results: dict[str, str | None], v: Variant) ->
             continue
         existing = pos_cost[r.ticker] if v.entry == "topup" else 0.0
         cfg = _sizing(v, room)
-        order = engine.size_order(r.sig_fair, [BookLevel(r.kalshi_ask, int(r.ask_size))], cash, cfg, existing_cost=existing)
+        book = books[r.ticker]
+        if v.depth == "top" and not v.consume:
+            sig_levels = [BookLevel(r.kalshi_ask, int(r.ask_size))]
+        else:
+            i = book.at_or_after(r.ts)
+            prev = taken.get(r.ticker)
+            used = prev[1] if v.consume and prev and abs(prev[0] - r.kalshi_ask) < 1e-9 else 0.0
+            sig_levels = _levels(v, r.kalshi_ask, r.ask_size, book.size2c[i], used)
+            if not sig_levels:
+                continue
+        order = engine.size_order(r.sig_fair, sig_levels, cash, cfg, existing_cost=existing)
         if not order.should_trade:
             continue
-        book = books[r.ticker]
         j = book.at_or_after(r.ts + v.latency_s)
         if j is None or book.ts[j] > r.ts + v.max_fill_wait_s:
             continue   # no quote soon enough after the signal: a logging gap, not a fill
         if math.isnan(book.ask[j]) or book.ask[j] > r.kalshi_ask + 1e-9 or book.size[j] <= 0:
             continue   # gone after latency
-        fill = engine.size_order(r.sig_fair, [BookLevel(float(book.ask[j]), int(book.size[j]))], cash,
+        ask_j = float(book.ask[j])
+        if v.depth == "top" and not v.consume:
+            fill_levels = [BookLevel(ask_j, int(book.size[j]))]
+        else:
+            prev = taken.get(r.ticker)
+            used = prev[1] if v.consume and prev and abs(prev[0] - ask_j) < 1e-9 else 0.0
+            fill_levels = [l for l in _levels(v, ask_j, book.size[j], book.size2c[j], used)
+                           if l.price <= max(p for p, _ in order.fills) + 1e-9]
+            if not fill_levels:
+                continue
+        fill = engine.size_order(r.sig_fair, fill_levels, cash,
                                  replace(cfg, max_stake=order.total_cost), existing_cost=existing)
         if not fill.should_trade:
             continue
+        if v.consume:
+            prev = taken.get(r.ticker)
+            base = prev[1] if prev and abs(prev[0] - ask_j) < 1e-9 else 0.0
+            taken[r.ticker] = (ask_j, base + fill.contracts)
         cash -= fill.total_cost
         pos_cost[r.ticker] += fill.total_cost
         match_cost[r.event_id] += fill.total_cost

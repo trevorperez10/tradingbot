@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import pandas as pd
 import pytest
@@ -201,3 +202,27 @@ def test_min_side_fair_skips_underdogs():
     dog = frame(q(0, 0.18, fair=0.20), q(1.5, 0.18, fair=0.20))         # +4%-ish edge on a 20% side
     assert len(simulate(dog, {TK: "no"}, Variant(sizing="flat", entry="once", max_edge=None))) == 1
     assert simulate(dog, {TK: "no"}, Variant(sizing="flat", entry="once", max_edge=None, min_side_fair=0.35)).empty
+
+
+# -- capacity options ------------------------------------------------------------------
+
+def test_consume_stops_refilling_from_the_same_contracts():
+    # the same 5 contracts sit at 0.48 for many ticks; a big flat order would "fill" them every tick without consume
+    rows = frame(*[q(t * 1.5, 0.48, size=5) for t in range(6)])
+    big = Variant(sizing="flat", flat_usd=1000, max_stake=1000, max_ticker_usd=1000)
+    assert simulate(rows, {TK: "yes"}, big)["contracts"].sum() > 5
+    assert simulate(rows, {TK: "yes"}, replace(big, consume=True))["contracts"].sum() == 5
+
+
+def test_consume_resets_when_the_ask_moves():
+    rows = frame(q(0, 0.48, size=5), q(1.5, 0.48, size=5), q(3, 0.47, size=5), q(4.5, 0.47, size=5))
+    v = Variant(sizing="flat", flat_usd=1000, max_stake=1000, max_ticker_usd=1000, consume=True, max_edge=None)
+    assert list(simulate(rows, {TK: "yes"}, v)["contracts"]) == [5, 5]
+
+
+def test_depth_2c_takes_the_rest_of_the_band_at_ask_plus_2c():
+    rows = frame(dict(q(0, 0.47, fair=0.55, size=5), ask_size_2c=20), dict(q(1.5, 0.47, fair=0.55, size=5), ask_size_2c=20))
+    v = Variant(sizing="flat", entry="once", flat_usd=1000, max_stake=1000, max_ticker_usd=1000, max_edge=None)
+    assert simulate(rows, {TK: "yes"}, v)["contracts"].sum() == 5
+    (t,) = simulate(rows, {TK: "yes"}, replace(v, depth="2c")).to_dict("records")
+    assert t["contracts"] == 20 and t["cost"] == pytest.approx(cost_of(0.47, 5) + cost_of(0.49, 15))
