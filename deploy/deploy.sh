@@ -32,11 +32,13 @@ ssh "$TARGET" "set -e; cd $APP
 echo "== service"
 ssh "$TARGET" "set -e
   sudo cp $APP/deploy/lagtrader.service $APP/deploy/lagtrader-settle.service $APP/deploy/lagtrader-settle.timer \
-    $APP/deploy/lagtrader-dashboard.service /etc/systemd/system/
+    $APP/deploy/lagtrader-dashboard.service $APP/deploy/lagtrader-tennis.service /etc/systemd/system/
   sudo systemctl daemon-reload
   sudo systemctl enable lagtrader >/dev/null
   sudo systemctl enable --now lagtrader-settle.timer >/dev/null
   sudo systemctl restart lagtrader
+  sudo systemctl enable lagtrader-tennis >/dev/null
+  sudo systemctl restart lagtrader-tennis
   sudo systemctl enable lagtrader-dashboard >/dev/null
   sudo systemctl restart lagtrader-dashboard
   sleep 20

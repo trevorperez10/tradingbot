@@ -29,6 +29,7 @@ ODDSPAPI_API_KEY=... .venv/bin/python coverage.py --games cs2           # record
 .venv/bin/python polymarket_us.py --games cs2 dota2                     # Polymarket US esports markets + best prices (free)
 caffeinate -i .venv/bin/python lagtrader.py --seconds 3600              # in-play Kalshi vs Polymarket-mid paper test -> lag_trades.db (free)
 .venv/bin/python lagtrader.py --grade                                   # settle, then score fills + every logged quote by edge band
+.venv/bin/python lagtrader.py --sport tennis --db lag_tennis.db --min-side-fair 0.65   # same test on ATP/WTA + Challengers
 .venv/bin/python lag_replay.py                                          # replay the variant grid over logged quotes, train/test holdout
 deploy/deploy.sh root@HOST                                              # install / update the always-on server copy of the lag test
 deploy/status.sh root@HOST                                              # is it running, quotes and fills per run
@@ -342,6 +343,13 @@ unchanged; Nov 14 2026):
   the esports backtest's "edge came from favourites" may be the same thing. Caveat as before: prints are asks
   someone took, which can carry the taker's information (buying the favourite right after a point). It needs a
   forward every-ask test on live Kalshi tennis books before it counts.
+- **Forward test live since Nov 14 2026 22:21 UTC:** `lagtrader.py --sport tennis` (service `lagtrader-tennis`,
+  `/var/lib/tradingbot/lag_tennis.db`) logs every linked tennis side. Kalshi series are `TENNIS_KALSHI_SERIES`
+  (passed as `KalshiRestClient(series_tickers=...)`); Polymarket series atp / wta. Tennis SharpEvents carry no game
+  (Kalshi tennis events have none). Paper trades use `--min-side-fair 0.65` with the usual 1-4% band, but the test
+  is the quote log: score favourites (fair >= 0.65) on every ask by edge band, matches not quotes. Challenger
+  Polymarket books are often 3-5c wide, so many sides fail `max_spread` for trading but are still logged. Tennis
+  start times are scheduled, not actual, so early "in-play" rows can be pre-match.
 
 Capacity (`research/capacity.py`, Nov 14 2026; live rules since Nov 12, 2.6 days, 131 matches): caps scale with the
 bankroll (5% per order and per market). `lag_replay.Variant(consume=True)` keeps contracts taken at an ask gone while
@@ -416,7 +424,9 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
 - The service runs `lagtrader.py --seconds 86400 --db /var/lib/tradingbot/lag_trades.db`: one session (run id) a
   day, restarted by systemd after each day and after any crash (`Restart=always`, 30s). SIGTERM is turned into a
   clean stop, so quotes are flushed and the run recorded.
-- `lagtrader-settle.timer` runs `lagtrader.py --settle` hourly, so the server's fills get their P&L without anyone
+- `lagtrader-tennis.service` runs the tennis version (`--sport tennis --min-side-fair 0.65`) into its own
+  `lag_tennis.db`, so the esports test is untouched. Not on the dashboard yet; read it with sqlite3 or a pull.
+- `lagtrader-settle.timer` runs `lagtrader.py --settle` hourly (both DBs), so the server's fills get their P&L without anyone
   logging in.
 - `lagtrader-dashboard.service` runs Streamlit bound to **127.0.0.1:8501 only**, with
   `DASHBOARD_DB=/var/lib/tradingbot/lag_trades.db` and `DASHBOARD_READONLY=1` (hides Run simulation and Coverage

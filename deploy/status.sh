@@ -5,7 +5,7 @@
 set -euo pipefail
 TARGET=${1:?usage: deploy/status.sh user@host}
 ssh "$TARGET" "set -e
-  echo \"bot: \$(systemctl is-active lagtrader)   dashboard: \$(systemctl is-active lagtrader-dashboard)   next settle: \$(systemctl show lagtrader-settle.timer -p NextElapseUSecRealtime --value)\"
+  echo \"bot: \$(systemctl is-active lagtrader)   tennis: \$(systemctl is-active lagtrader-tennis)   dashboard: \$(systemctl is-active lagtrader-dashboard)   next settle: \$(systemctl show lagtrader-settle.timer -p NextElapseUSecRealtime --value)\"
   echo; journalctl -u lagtrader --no-pager -n 8 -o short-iso
   echo; sqlite3 -readonly -header -column /var/lib/tradingbot/lag_trades.db \"
     SELECT run_id, COUNT(*) AS quotes, COUNT(DISTINCT event_id) AS matches,

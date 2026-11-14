@@ -377,3 +377,36 @@ def test_heartbeat_reports_even_with_nothing_linked():
     clock.sleep(30)
     feed.get_markets()
     assert len(beats) == 2 and beats[1]["source"] == "lagtrader" and beats[1]["updated_ts"] == NOW.isoformat()
+
+
+# -- tennis ----------------------------------------------------------------------------
+
+def test_tennis_links_without_a_game_and_labels_the_sport():
+    tk0, tk1 = "KXATPMATCH-26NOV09FRITIR-FRI", "KXATPMATCH-26NOV09FRITIR-TIR"
+    m = PolyMatch(event_id="e2", condition_id="0xc1", slug="atp-fritz-tirante", title="Fritz vs Tirante", game="atp",
+                  outcomes=("Taylor Fritz", "Thiago Agustin Tirante"), token_ids=("tok0", "tok1"),
+                  start_time=NOW - timedelta(minutes=20), closed=False, winner=None, volume=1e5, league="Paris")
+    ev = KalshiEvent("KXATPMATCH-26NOV09FRITIR", "Fritz vs Tirante",
+                     (KalshiOutcome(tk0, "Taylor Fritz"), KalshiOutcome(tk1, "Thiago Agustin Tirante")),
+                     NOW - timedelta(minutes=20), game=None, series_ticker="KXATPMATCH")
+    rest = FakeRest({tk0: book(tk0, (0.48, 100)), tk1: book(tk1, (0.53, 100))}, events=[ev])
+    feed, _ = feed_for(rest, FakeClob(quotes(0.50, 0.52)), matches=[m], sport="tennis", games=("atp", "wta"))
+    assert [km.ticker for km in feed.list_markets()] == [tk0, tk1]
+    (sm,) = feed.get_markets()
+    assert sm.sport == "tennis"
+
+
+def test_tennis_cli_uses_the_tennis_series(monkeypatch):
+    import lagtrader
+    seen = {}
+
+    class Rest:
+        def __init__(self, series_tickers=None):
+            seen["series"] = series_tickers
+
+    monkeypatch.setattr(lagtrader, "KalshiRestClient", Rest)
+    monkeypatch.setattr(lagtrader, "grade", lambda db, rest, run: "graded")
+    assert lagtrader.main(["--sport", "tennis", "--db", ":memory:", "--grade"]) == 0
+    assert seen["series"] == list(lagtrader.TENNIS_KALSHI_SERIES)
+    with pytest.raises(SystemExit):
+        lagtrader.main(["--sport", "tennis", "--games", "cs2", "--db", ":memory:", "--grade"])

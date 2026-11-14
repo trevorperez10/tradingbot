@@ -13,6 +13,7 @@ it forward against every ask:
     python lagtrader.py --seconds 3600          # paper session -> lag_trades.db
     python lagtrader.py --settle                # settle open trades from Kalshi results (free)
     python lagtrader.py --grade                 # fills + every logged quote, scored against results
+    python lagtrader.py --sport tennis --db lag_tennis.db --min-side-fair 0.65   # tennis (ATP/WTA + Challengers)
 
 Read-only on both venues. Nothing here places orders.
 """
@@ -41,7 +42,7 @@ from live import settle_live_trades
 from matcher import EventMatch, EventResolver, SharpEvent
 from odds_client import SharpMarket
 from paper_trader import PaperTrader, TraderConfig
-from polymarket_client import ESPORTS_SERIES, PolyMatch, PolymarketClient
+from polymarket_client import ESPORTS_SERIES, TENNIS_SERIES, PolyMatch, PolymarketClient
 from shadow import ShadowExecutor, ShadowLimits, settle_shadow
 from view_logs import fmt, md_table
 
@@ -107,9 +108,16 @@ class ClobBooks:
 # Feed: Polymarket fair values + linked Kalshi books, for PaperTrader
 # --------------------------------------------------------------------------
 
+# Kalshi match-winner series per sport. Esports uses games.KALSHI_SERIES_GAMES (KalshiRestClient's default).
+# Tennis: tour and Challenger singles. ITF has no Polymarket counterpart; KXATPGAME / KXWTAGAME are empty (Nov 2026).
+TENNIS_KALSHI_SERIES = ("KXATPMATCH", "KXWTAMATCH", "KXATPCHALLENGERMATCH", "KXWTACHALLENGERMATCH")
+SPORT_GAMES = {"esports": tuple(sorted(ESPORTS_SERIES)), "tennis": tuple(sorted(TENNIS_SERIES))}
+
+
 @dataclass(frozen=True)
 class LagConfig:
     games: tuple[str, ...] = tuple(sorted(ESPORTS_SERIES))
+    sport: str = "esports"           # labels the fair values; the Kalshi series come from the KalshiRestClient
     ahead_s: float = 7200.0          # link (and log) matches starting within 2h; trading waits for the start
     in_play_s: float = 4 * 3600.0    # ... or started under 4h ago
     refresh_s: float = 300.0         # re-list matches and re-link this often
@@ -160,7 +168,9 @@ class LagFeed:
             return
         self.window_matches = len(matches)
         by_id = {f"poly:{m.condition_id}": m for m in matches}
-        sharp = [SharpEvent(eid, m.outcomes, m.start_time, m.league, m.game) for eid, m in by_id.items()]
+        # Kalshi tennis events carry no game, so the tour isn't compared (the series already pick tennis)
+        sharp = [SharpEvent(eid, m.outcomes, m.start_time, m.league, m.game if self.config.sport == "esports" else None)
+                 for eid, m in by_id.items()]
         res = self.resolver.resolve(sharp, events)
         self.links = {em.sharp_event_id: (by_id[em.sharp_event_id], em) for em in res.matches}
         log.info("linked %d of %d Polymarket matches to Kalshi", len(self.links), len(matches))
@@ -219,7 +229,7 @@ class LagFeed:
             p0 = self.fair0(m)
             if p0 is None:
                 continue
-            out.append(SharpMarket(event_id=em.sharp_event_id, sport="esports", league=m.league, sport_key=m.game,
+            out.append(SharpMarket(event_id=em.sharp_event_id, sport=self.config.sport, league=m.league, sport_key=m.game,
                                    outcomes=m.outcomes, decimal_odds=(1 / p0, 1 / (1 - p0)), book="polymarket_mid",
                                    timestamp=self.wall(), start_time=m.start_time, sharp_source="polymarket"))
         return out
@@ -438,7 +448,10 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--db", default="lag_trades.db")
     p.add_argument("--seconds", type=float, default=3600.0)
-    p.add_argument("--games", nargs="+", default=list(LagConfig.games), choices=sorted(ESPORTS_SERIES))
+    p.add_argument("--sport", choices=sorted(SPORT_GAMES), default="esports",
+                   help="tennis: ATP/WTA tour and Challenger singles; run it as its own process with its own --db")
+    p.add_argument("--games", nargs="+", choices=sorted(ESPORTS_SERIES | TENNIS_SERIES),
+                   help="default: every game of --sport")
     p.add_argument("--poll", type=float, default=1.5, help="seconds between ticks (one Polymarket + one Kalshi call)")
     p.add_argument("--min-edge", type=float, default=0.01)
     p.add_argument("--max-edge", type=float, default=0.04, help="bigger gaps lost in the backtest: Polymarket was stale")
@@ -464,7 +477,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--run", help="limit --grade / --settle to one run id")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    db, rest = TradeDB(args.db), KalshiRestClient()
+    games = tuple(args.games or SPORT_GAMES[args.sport])
+    if not set(games) <= set(SPORT_GAMES[args.sport]):
+        p.error(f"--games {' '.join(games)} aren't all {args.sport}")
+    db = TradeDB(args.db)
+    rest = KalshiRestClient(series_tickers=list(TENNIS_KALSHI_SERIES)) if args.sport == "tennis" else KalshiRestClient()
     if args.settle:
         print("settled %d trades, P&L $%+.2f" % settle_live_trades(db, rest, args.run))
         open_shadow = [r["ticker"] for r in db.shadow_unsettled()]
@@ -475,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         print(grade(db, rest, args.run))
         return 0
 
-    lag = LagConfig(games=tuple(args.games), in_play_only=not args.pre_match, max_spread=args.max_spread)
+    lag = LagConfig(games=games, sport=args.sport, in_play_only=not args.pre_match, max_spread=args.max_spread)
     qlog = LagQuoteLog(db)
     status = {"run_id": None}
     feed = LagFeed(PolymarketClient(), rest, ClobBooks(), lag, recorder=qlog.record,
