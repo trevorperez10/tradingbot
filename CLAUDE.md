@@ -396,6 +396,11 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
   tunnel target must be `127.0.0.1`, not `localhost`: on the server `localhost` resolves to `::1` first, and
   Streamlit listens on IPv4 only, so a `localhost` target gives "channel N: open failed: connect failed: Connection
   refused" on every page load.
+- **Always-on tunnel on the Mac:** `deploy/mac/install_tunnel.sh root@HOST` installs a per-user LaunchAgent
+  (`com.tradingbot.dashboard-tunnel`, `~/Library/LaunchAgents`). It runs that ssh tunnel with BatchMode and
+  keepalives, starts at login, and launchd restarts it whenever it exits (sleep, Wi-Fi change), throttled to 30s.
+  Killed on purpose, it was back in 22s (Nov 14 2026). Log: `~/Library/Logs/tradingbot-tunnel.log`. Remove it with
+  `deploy/mac/uninstall_tunnel.sh`. Installed on the user's laptop, so http://localhost:8501 works as a bookmark.
 - The Lag test tab loads **a recent window of one session** (Quotes: 30 min / 2h default / 4h), only
   `LAG_VIEW_COLS`, read in 50k-row chunks, held in one shared `st.cache_resource` frame. Names and games are
   worked out per market, not per row. Each of these was needed: a busy 10h session is ~780k quotes, and loading it
