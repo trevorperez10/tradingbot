@@ -98,6 +98,7 @@ Max drawdown is computed on bankroll + cumulative realized P&L in fill order. Mo
 | `copytrader.py` | `backfill` / `rank` / `follow` / `settle` CLI. `CopyFeed` turns leader buys into one-sided `SharpMarket`s, `CopyKalshi` exposes only the copied side's linked market on a venue, `CopySession` runs one unchanged `PaperTrader` per venue (`<run>` Kalshi, `<run>-pmus` Polymarket US) | done + tested; both venues traded in 4-min live checks, no live follow hour yet |
 | `lagtrader.py` | Live paper test: Polymarket CLOB mid as fair value vs batched Kalshi in-play books, PaperTrader with a max-edge cap, every comparison in `lag_quotes`, `--grade` scores fills and the whole quote set | done + tested; first 3-min live check ok |
 | `lag_replay.py` | Offline variant grid over `lag_quotes`: same execution rules as the bot, train/test split by match, pick on train t-stat, report test | done + tested; needs more settled data |
+| `executor.py` | Demo-exchange executor: `DemoTrader` (signed V2 IOC create, balance, fills; demo hosts only), `DemoExecutor` (PaperTrader hook: shadow decides, then the same order goes to demo, logged in `demo_orders`; stop file, daily cap, error breaker, no POST retry), `reconcile`, CLI `check` / `smoke` / `reconcile` | done + tested; not yet run against demo (needs the user's demo key) |
 | `shadow.py` | Shadow mode: for each paper signal, the order a live bot would send (Create Order V2, IOC bid), live risk limits, simulated IOC fill on the book at arrival, `shadow_orders` log + settlement. No network code | done + tested; live on the server from Nov 14 2026 |
 | `metrics.py` | Pure pandas: `summarize`, `per_run`, `distribution`, `max_drawdown` | done + tested |
 | `view_logs.py` | Markdown report; `--run`, `--last` filters; `report()` reused by `--seeds` | done + tested |
@@ -128,6 +129,10 @@ Live credentials (environment only, never committed or printed):
   - Coverage gap: OddsPapi lists far fewer CS2 fixtures than Kalshi has open events (see Full-day sweep), and only some of those have a Pinnacle line.
   - Fixtures also carry `participant{1,2}ShortName` / `Abbr`, which could feed the alias table.
 - `ODDS_API_KEY`: The Odds API key. No esports coverage; keep it for tennis. Odds calls cost quota, so keep `min_refresh_s` (default 30s) well above the trader's 1s poll.
+- `KALSHI_DEMO_API_KEY` + `KALSHI_DEMO_PRIVATE_KEY_PATH` (or `KALSHI_DEMO_PRIVATE_KEY`): **demo** exchange key from
+  https://demo.kalshi.co (separate accounts and keys from production). Only `executor.py` reads them. On the server
+  they live in `/etc/tradingbot/demo.env` + `kalshi-demo.pem` (root:bot 0640), installed by the user with
+  `deploy/enable_demo.sh`.
 - `KALSHI_API_KEY` is the API key ID, plus `KALSHI_PRIVATE_KEY_PATH` (PEM file) or `KALSHI_PRIVATE_KEY` (PEM text). Only portfolio endpoints and the WebSocket need them. REST market data is public.
 - Signing is `base64(RSA-PSS-SHA256(timestamp_ms + METHOD + path))`. `path` includes `/trade-api/v2` (or `/trade-api/ws/v2`) and excludes the query string.
 
@@ -552,8 +557,8 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
 
 A dry run of a real-money executor on the lag bot's signals. On the server since Nov 14 2026 06:41 UTC (session
 `2fb3b0b0`). **It sends nothing:** shadow.py has no network code, kalshi_client has no write endpoints, and
-`tests/test_shadow.py::test_nothing_can_send_an_order` enforces both. The read-only rule below still holds; going live
-would need a separate, opt-in executor module plus a deliberate change to that rule by the user.
+`tests/test_shadow.py::test_nothing_can_send_an_order` enforces both. Sending, to the demo exchange only, is
+`executor.py` (next section), which wraps this executor; real money still needs the user's decision (Rules).
 - Hook: `PaperTrader(on_execute=...)` is called for every signal when its order would arrive (after the simulated
   latency), with the book re-read then. `ShadowExecutor.on_execute` decides independently of the paper bot.
 - Limits (`ShadowLimits`, flags `--shadow-*`): $150 bankroll, quarter Kelly, 1% min edge, $5 per order (fees
@@ -572,6 +577,32 @@ would need a separate, opt-in executor module plus a deliberate change to that r
 - Settlement: `lagtrader.py --settle` (and the hourly timer) also settles shadow orders from Kalshi results. The
   dashboard's Lag test tab has a Shadow mode section: orders it would send, blocked reasons, fill rate, spend,
   settled P&L, and the last 50 decisions.
+
+## Demo exchange (executor.py, `lagtrader.py --shadow --demo`)
+
+Stage 2 of the rollout (paper -> shadow -> **demo** -> tiny live). Built Nov 15 2026 after the user changed the
+read-only rule for the demo exchange only.
+- Demo REST base `https://external-api.demo.kalshi.co/trade-api/v2` (also `demo-api.kalshi.co`); WebSocket
+  `wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2`. Credentials are not shared with production.
+- Demo lists the same esports events as production under the same tickers (every open prod CS2 / Dota 2 /
+  Valorant event was there, Nov 15 2026), but its books are nearly empty (3 of 100 CS2 books had orders). So IOCs
+  mostly fill 0: this stage tests signing, payloads, responses, errors, rate limits and reconciliation, not P&L.
+  The shadow log keeps measuring fills against production books.
+- Create Order V2: `POST /portfolio/events/orders`; 201 = accepted, then read `fill_count` / `remaining_count`
+  (IOC: final), `average_fill_price`, `average_fee_paid`, `ts_ms`. Default cost 10 rate-limit tokens per request.
+  Fills: `GET /portfolio/fills` (`order_id`, `ticker`, `min_ts`; `count_fp`, `yes_price_dollars`, `is_taker`,
+  `fee_cost`).
+- `DemoExecutor` wraps `ShadowExecutor`: shadow makes every decision with its limits; each `would_send` is sent
+  with the same body and `client_order_id` `demo-<run>-<id>` and logged in `demo_orders` (status accepted / error /
+  stopped, HTTP status, exchange order id, fills, latency, request and response). Extra stops: the stop file
+  (`/var/lib/tradingbot/DEMO_STOP`, checked before every send), `--demo-max-orders` per UTC day (300), and a breaker
+  after 5 failed sends in a row. A POST is never retried; `executor.py reconcile` compares exchange fills with
+  the log and lists fills for orders whose response was lost.
+- Server: `lagtrader.service` reads `EnvironmentFile=-/etc/tradingbot/demo.env` and appends `$DEMO_FLAG`; without the
+  file the bot is shadow-only. `deploy/enable_demo.sh root@HOST key.pem` (asks for the key id, runs `executor.py
+  check`, restarts the bot) / `deploy/disable_demo.sh root@HOST`. `deploy/status.sh` shows demo on/off and orders.
+- What to check before live: orders accepted (no 400s from payload shape or price grid), latency, 429 behaviour,
+  `reconcile` clean for days, the stop file and breaker work, and no order outside the shadow limits.
 
 ## Lag replay (lag_replay.py)
 
@@ -663,6 +694,10 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
 ## Rules
 
 - Change the math only together with tests. The randomized invariant test in `tests/test_engine.py` covers hard caps, depth and edge.
-- Never add order-placement endpoints. Kalshi access stays read-only.
+- Order placement lives only in `executor.py`, and it may reach only Kalshi's **demo** exchange (`require_demo`;
+  `tests/test_executor.py::test_only_executor_can_place_orders_and_only_on_demo` fails if any other module POSTs to a
+  portfolio endpoint). The user changed the old read-only rule on Nov 14 2026 to allow this demo stage. Real-money
+  trading needs another explicit decision by the user: until then, never add a production order path, and never
+  read production credentials for writes. `kalshi_client.py` and `shadow.py` stay read-only.
 - Judge strategy changes across many seeds (`--seeds 50`), not single runs. Trades on the same match are correlated, so one run is noisy.
 - Mock results are an upper bound. With `--quote-noise 0` the sharp book is the truth. Check changes under `--quote-noise 0.15 --kalshi-lag 10` as well.

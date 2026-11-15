@@ -535,6 +535,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--latency-max", type=float, default=1.0)
     p.add_argument("--shadow", action="store_true",
                    help="shadow mode: log the orders a live bot would send (shadow.py), never sending anything")
+    p.add_argument("--demo", action="store_true",
+                   help="with --shadow: also send every 'would_send' order to Kalshi's DEMO exchange (fake money; "
+                        "executor.py, needs KALSHI_DEMO_API_KEY / KALSHI_DEMO_PRIVATE_KEY_PATH)")
+    p.add_argument("--demo-max-orders", type=int, default=300, help="demo sends per UTC day")
+    p.add_argument("--demo-stop-file", default="/var/lib/tradingbot/DEMO_STOP",
+                   help="if this file exists, nothing is sent to demo")
     p.add_argument("--shadow-bankroll", type=float, default=ShadowLimits.bankroll)
     p.add_argument("--shadow-max-order", type=float, default=ShadowLimits.max_order_usd)
     p.add_argument("--shadow-max-match", type=float, default=ShadowLimits.max_match_usd)
@@ -552,6 +558,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--run", help="limit --grade / --settle to one run id")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.demo and not args.shadow:
+        p.error("--demo needs --shadow: the shadow executor makes every decision")
     games = tuple(args.games or SPORT_GAMES[args.sport])
     if not set(games) <= set(SPORT_GAMES[args.sport]):
         p.error(f"--games {' '.join(games)} aren't all {args.sport}")
@@ -601,7 +609,16 @@ def main(argv: list[str] | None = None) -> int:
             max_match_usd=args.shadow_max_match, max_open_usd=args.shadow_max_open,
             max_daily_loss=args.shadow_max_daily_loss))
         trader.on_execute = shadow.on_execute
-        print(f"shadow mode on: ${shadow.open_usd:.2f} already open from earlier sessions; nothing is ever sent")
+        print(f"shadow mode on: ${shadow.open_usd:.2f} already open from earlier sessions")
+    demo = None
+    if args.demo:
+        from executor import DemoExecutor, DemoLimits, DemoTrader, demo_auth_from_env
+        demo_trader = DemoTrader(demo_auth_from_env())
+        demo = DemoExecutor(shadow, demo_trader, db, DemoLimits(max_orders_per_day=args.demo_max_orders,
+                                                                 stop_file=args.demo_stop_file))
+        trader.on_execute = demo.on_execute
+        print(f"DEMO exchange on ({demo_trader.base_url}): shadow 'would_send' orders are sent there (fake money); "
+              f"balance ${demo_trader.balance():,.2f}; stop file {args.demo_stop_file}")
     print(f"run {trader.run_id}: {len(feed.links)} linked matches, {len(trader.markets)} tradable Kalshi markets now")
     signal.signal(signal.SIGTERM, _interrupt)   # systemd stops services with SIGTERM: flush the log and record the run
     try:
@@ -627,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"favourites: {fav.summary}")
     if shadow is not None:
         print(f"shadow orders: {shadow.counts}")
+    if demo is not None:
+        print(f"demo orders: {demo.counts}" + (f"; halted: {demo.halted}" if demo.halted else ""))
     print(f"logged {qlog.logged:,} quotes; feed errors {feed.stats}. Grade later: python lagtrader.py --grade --db {args.db}")
     return 0
 

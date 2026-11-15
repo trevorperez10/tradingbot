@@ -134,6 +134,29 @@ CREATE INDEX IF NOT EXISTS idx_lag_quotes_ts ON lag_quotes (ts);
 CREATE INDEX IF NOT EXISTS idx_lag_quotes_ticker ON lag_quotes (ticker, ts);
 
 -- Shadow mode (shadow.py): the orders a live bot would have sent, never sent. One row per paper signal.
+CREATE TABLE IF NOT EXISTS demo_orders (
+    demo_id          TEXT PRIMARY KEY,
+    shadow_order_id  TEXT,              -- the shadow_orders decision this order came from
+    run_id           TEXT NOT NULL,
+    created_ts       REAL NOT NULL,
+    ticker           TEXT NOT NULL,
+    client_order_id  TEXT,
+    price            REAL,
+    count            REAL,
+    status           TEXT NOT NULL CHECK (status IN ('accepted', 'error', 'stopped')),
+    http_status      INTEGER,
+    order_id         TEXT,              -- the demo exchange's id
+    fill_count       REAL,
+    remaining_count  REAL,
+    avg_fill_price   REAL,
+    avg_fee          REAL,
+    latency_ms       REAL,
+    error            TEXT,
+    request          TEXT,              -- the Create Order (V2) body sent
+    response         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_demo_orders_ts ON demo_orders (created_ts);
+
 CREATE TABLE IF NOT EXISTS shadow_orders (
     order_id        TEXT PRIMARY KEY,
     run_id          TEXT NOT NULL,
@@ -484,6 +507,24 @@ class TradeDB:
     SHADOW_COLS = ("order_id", "run_id", "created_ts", "ticker", "event_id", "outcome_index", "side_name", "fair",
                    "signal_ask", "status", "block_reason", "limit_price", "intended_count", "edge", "payload",
                    "filled_count", "avg_price", "fee", "cost", "result", "pnl", "settled_ts")
+
+    DEMO_COLS = ("demo_id", "shadow_order_id", "run_id", "created_ts", "ticker", "client_order_id", "price", "count",
+                 "status", "http_status", "order_id", "fill_count", "remaining_count", "avg_fill_price", "avg_fee",
+                 "latency_ms", "error", "request", "response")
+
+    def insert_demo_order(self, row: dict) -> None:
+        cols = self.DEMO_COLS
+        with self.conn:
+            self.conn.execute(f"INSERT INTO demo_orders ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)})",
+                              {c: row.get(c) for c in cols})
+
+    def demo_orders_sent_since(self, ts: float) -> int:
+        """Orders actually sent (accepted or failed), not ones the stop file or a cap held back."""
+        return self.conn.execute("SELECT COUNT(*) FROM demo_orders WHERE created_ts >= ? AND status != 'stopped'",
+                                 (ts,)).fetchone()[0]
+
+    def demo_orders_df(self) -> pd.DataFrame:
+        return pd.read_sql_query("SELECT * FROM demo_orders ORDER BY created_ts", self.conn)
 
     def insert_shadow_order(self, row: dict) -> None:
         cols = self.SHADOW_COLS
