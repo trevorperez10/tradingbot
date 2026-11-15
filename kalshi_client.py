@@ -38,7 +38,7 @@ from urllib.parse import urlparse
 import numpy as np
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from pydantic import BaseModel, ConfigDict
 
 from engine import BookLevel
@@ -226,12 +226,16 @@ class KalshiAuthError(RuntimeError):
 
 
 class KalshiAuth:
-    """Signs Kalshi requests: base64(RSA-PSS-SHA256(timestamp_ms + METHOD + path)).
+    """Signs Kalshi requests: base64(signature over timestamp_ms + METHOD + path).
 
+    Two key types (docs.kalshi.com, API keys): Ed25519 (Kalshi's recommended type; signs the text directly, 64-byte
+    signature) or 2048-bit RSA (RSA-PSS, SHA-256, MGF1-SHA-256, salt = digest length). Kalshi verifies with the
+    algorithm of the registered public key, so the type comes from the parsed key, not the PEM header.
     `path` is the URL path including /trade-api/v2 and excluding the query string.
     """
 
-    def __init__(self, key_id: str, private_key: rsa.RSAPrivateKey, clock: Callable[[], float] = time.time):
+    def __init__(self, key_id: str, private_key: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey,
+                 clock: Callable[[], float] = time.time):
         self.key_id = key_id
         self.private_key = private_key
         self.clock = clock
@@ -239,8 +243,8 @@ class KalshiAuth:
     @classmethod
     def from_pem(cls, key_id: str, pem: bytes | str, **kwargs: Any) -> KalshiAuth:
         key = serialization.load_pem_private_key(pem.encode() if isinstance(pem, str) else pem, password=None)
-        if not isinstance(key, rsa.RSAPrivateKey):
-            raise KalshiAuthError("Kalshi private key must be RSA")
+        if not isinstance(key, (rsa.RSAPrivateKey, ed25519.Ed25519PrivateKey)):
+            raise KalshiAuthError("Kalshi private key must be Ed25519 or RSA")
         return cls(key_id, key, **kwargs)
 
     @classmethod
@@ -257,6 +261,8 @@ class KalshiAuth:
 
     def sign(self, timestamp_ms: str, method: str, path: str) -> str:
         message = f"{timestamp_ms}{method.upper()}{path.split('?')[0]}".encode()
+        if isinstance(self.private_key, ed25519.Ed25519PrivateKey):
+            return base64.b64encode(self.private_key.sign(message)).decode()
         signature = self.private_key.sign(
             message,
             padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),

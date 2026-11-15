@@ -134,7 +134,9 @@ Live credentials (environment only, never committed or printed):
   they live in `/etc/tradingbot/demo.env` + `kalshi-demo.pem` (root:bot 0640), installed by the user with
   `deploy/enable_demo.sh`.
 - `KALSHI_API_KEY` is the API key ID, plus `KALSHI_PRIVATE_KEY_PATH` (PEM file) or `KALSHI_PRIVATE_KEY` (PEM text). Only portfolio endpoints and the WebSocket need them. REST market data is public.
-- Signing is `base64(RSA-PSS-SHA256(timestamp_ms + METHOD + path))`. `path` includes `/trade-api/v2` (or `/trade-api/ws/v2`) and excludes the query string.
+- Signing is `base64(signature(timestamp_ms + METHOD + path))`. Kalshi keys are **Ed25519** (its recommended type; a
+  ~119-byte PEM saved as a .txt, signs the text directly) or 2048-bit RSA (RSA-PSS-SHA256). `KalshiAuth` takes both;
+  the type comes from the parsed key, not the PEM header. `path` includes `/trade-api/v2` (or `/trade-api/ws/v2`) and excludes the query string.
 
 Live wiring: `KalshiRestClient.esports_events()` + `SharpEvent.from_market()` → `EventResolver.resolve()` → `.kalshi_markets()` gives linked markets for `PaperTrader`. Kalshi's per-side label is `yes_sub_title`.
 

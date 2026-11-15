@@ -397,3 +397,24 @@ def test_persistent_timeouts_raise_api_error():
     session = RecordingSession([requests.ReadTimeout("x")] * 3)
     with pytest.raises(KalshiApiError, match="ReadTimeout after 3 tries"):
         KalshiRestClient(session=session, max_retries=2, sleep=lambda s: None).get_orderbook("T")
+
+
+def test_ed25519_keys_sign_the_text_directly():
+    """Kalshi's recommended key type (a ~119-byte PKCS#8 PEM). Signature: base64 of the 64-byte Ed25519 signature."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    key = ed25519.Ed25519PrivateKey.generate()
+    pem = _pem(key)
+    assert len(pem) < 130
+    a = KalshiAuth.from_pem("key-ed", pem, clock=lambda: 1_700_000_000.123)
+    h = a.headers("POST", "/trade-api/v2/portfolio/events/orders?x=1")
+    sig = base64.b64decode(h["KALSHI-ACCESS-SIGNATURE"])
+    assert len(sig) == 64
+    key.public_key().verify(sig, b"1700000000123POST/trade-api/v2/portfolio/events/orders")
+    with pytest.raises(Exception):
+        key.public_key().verify(sig, b"1700000000123GET/trade-api/v2/portfolio/events/orders")
+
+
+def test_other_key_types_are_refused():
+    from cryptography.hazmat.primitives.asymmetric import ec
+    with pytest.raises(KalshiAuthError, match="Ed25519 or RSA"):
+        KalshiAuth.from_pem("k", _pem(ec.generate_private_key(ec.SECP256R1())))
