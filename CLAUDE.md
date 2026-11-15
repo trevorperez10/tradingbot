@@ -344,6 +344,24 @@ unchanged; Nov 14 2026):
   first group and -9.9% (t -4.8) on the second. **Lesson: never analyse a partial download whose failures can
   correlate with the outcome; finish (or randomly sample) first.** The esports backtest fetched every market
   sequentially, so it isn't affected, and its favourite result stands on its own.
+- **Other tennis approaches** (`research/tennis_explore.py`, `research/tennis_pre90.py`; Nov 15 2026; 29.5M Kalshi
+  prints, 3,399 matches; train = matches before Oct 13 14:24 UTC (60%), candidate needs train t >= 3, survivor
+  needs test t >= 2, both fixed before running):
+  - Kalshi taker buys lose at every in-play price (-0.3% to -14%), and after any prior 30s move (no momentum or
+    reversal: every band -2.5% to -6.9%, t -2 to -11).
+  - Maker side of every print (0.0175 maker fee): in-play +0.1% to +1.6%, never above t 1 on train. Not an edge,
+    and real queue position would make it worse.
+  - Reverse lag (buy Polymarket when it lags the last Kalshi print): before fees +4-9% at 4%+ gaps in-play but t
+    1-2; with the Polymarket US fee (θ 0.095) nothing is positive and significant.
+  - **Pre-match 90-97c favourites** passed the rule dollar-weighted (train +4.8% t 4.3, test +4.9% t 4.7), but it is
+    informed flow, not a rule: equal-weighted (one buy per match, or one per side-minute) it **loses 4-7%** (test t
+    -2.2 to -2.4). The profit sits in the 35 busiest matches (25-1,250 pre-match 90c+ prints), which all won,
+    likely walkovers / injury news priced in by insiders. Buying every 90c+ ask loses.
+  - Post-hoc lead, not tested forward: at a pre-match 90-97c print with 5+ such prints on that side in the prior
+    10 min, the side won 98.7-100% at ~93c (5-20 prints: +3.1% / +2.3% train / test; 50+: all 21 matches won).
+    About 160 matches in 2 months, and one loss costs ~13 wins. It needs Kalshi's trade tape polled live
+    (`/markets/trades`, public), which nothing logs yet.
+  - Conclusion: no viable tennis strategy for a taker on Kalshi from these data.
 - **Forward test live since Nov 14 2026 22:21 UTC:** `lagtrader.py --sport tennis` (service `lagtrader-tennis`,
   `/var/lib/tradingbot/lag_tennis.db`) logs every linked tennis side. Kalshi series are `TENNIS_KALSHI_SERIES`
   (passed as `KalshiRestClient(series_tickers=...)`); Polymarket series atp / wta. Tennis SharpEvents carry no game
