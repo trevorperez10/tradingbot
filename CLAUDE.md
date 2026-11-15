@@ -306,6 +306,26 @@ Kalshi vs Polymarket lag backtest (`research/kevents.py`, `ktrades.py`, `lag.py`
 - Timestamps: `astype("int64")` on microsecond datetimes is not nanoseconds. Convert with
   `(dt - pd.Timestamp(0)) / pd.Timedelta(seconds=1)`.
 
+Why the lag strategy works: two diagnostics (`research/lag_diagnostics.py live|backtest`; Nov 15 2026). The 90-day
+set was rebuilt with `sport_links.py` + `ktrades_par.py` (5,193 of 5,324 linked markets; the other 131 never traded,
+and the final pass had no failures) into `/var/tmp/lag_esports`:
+- **Who moves after a signal** (live quotes Nov 9-15, 938 bot signals on 214 matches, one per market-minute): the
+  2.55c gap closes from both sides. The Kalshi ask moves toward Polymarket +0.55c in 5s, +1.41c in 30s, +2.21c in
+  5 min (t 5-9), and the bid follows. Polymarket moves toward Kalshi 0.37c, 0.45c, 1.26c (t 2.5-5). So Kalshi does
+  lag (about 60-75% of the gap), and about a third is Polymarket noise. Selling early doesn't work: the Kalshi bid
+  stays 2.5-3.3c under the price paid for 5 min, so the edge is only collected by holding to the result. The
+  90-day print version shows Polymarket's 30s *median* of prints moving 1.4c toward Kalshi, but that fair is
+  stale by construction; the live CLOB mid is the cleaner measure.
+- **Is it just a favourite bias?** No, on 90 days. In-play favourites at Polymarket 65-85% returned -0.9% / +0.7% /
+  +1.6% (all t < 1) when Kalshi was dearer than Polymarket, +2.8% at 0-1% cheaper and **+4.1% (t 2.2) at 1-4%
+  cheaper**. 85%+: about 0 when dearer, +4.1% (t 4.0) at 1-4% cheaper, both halves. 35-65% at 1-4%: +3.9% (t 1.5).
+  Underdogs (<35%) lose at every gap. So the gap matters, and a Kalshi-only favourites rule has no support.
+  The live week (323 matches) showed favourites 65-85% paying +4-6% at every gap, including dearer ones; against
+  2,300+ matches of history that is most likely noise, and a reason the live P&L is running above expectations.
+- Working hypothesis: Polymarket's in-play esports market (where the fast traders are) moves first; Kalshi's thin
+  books catch up over seconds to minutes. Small gaps on sides Polymarket rates as likely winners are mostly real
+  lag; on underdogs a "discount" is mostly Polymarket overrating them. Keep the Polymarket dependency.
+
 Per-map version of the lag backtest (`research/maps_collect.py`, `research/maps_lag.py`; Nov 12 2026):
 - Kalshi map-winner series: `KXCS2MAP` (older `KXCSGOMAP`; `KXCS2MAPWINNER` is empty), `KXDOTA2MAP`, `KXLOLMAP`
   ("Game N"), `KXVALORANTMAP`. The event ticker is the match code plus `-N` (`KXCS2GAME-26NOV112330VITFURIA` ->
