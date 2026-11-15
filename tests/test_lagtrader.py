@@ -470,3 +470,37 @@ def test_quoted_tickers_and_minute_asks(tmp_path):
         assert db.lag_quoted_tickers(since_ts=0, quiet_s=100, now=150) == []
         m = db.lag_minute_asks_df()
         assert list(m.ts) == [0.0, 70.0] and set(m.result) == {"yes"}
+
+
+# -- dashboard speed helpers ---------------------------------------------------------------------------------------
+
+def _q(run, ts, ticker=TK0):
+    return dict(ts=ts, ticker=ticker, event_id="poly:a", outcome_index=0, in_play=1, fair_prob=0.5, poly_spread=0.01,
+                kalshi_ask=0.48, ask_size=10, edge=0.01, run_id=run)
+
+
+def test_lag_sessions_are_kept_by_a_trigger(tmp_path):
+    path = str(tmp_path / "s.db")
+    with TradeDB(path) as db:
+        db.insert_lag_quotes([_q("r1", 10), _q("r1", 30), _q("r2", 50)])
+        db.insert_lag_quotes([_q("r1", 5)])
+        s = db.lag_sessions_df().set_index("run_id")
+        assert s.loc["r1"].tolist() == [5, 30, 3] and s.loc["r2"].tolist() == [50, 50, 1]
+    import sqlite3
+    con = sqlite3.connect(path)                     # an old DB: quotes but no summary table or trigger yet
+    con.execute("DROP TRIGGER lag_sessions_upkeep"); con.execute("DROP TABLE lag_sessions"); con.commit(); con.close()
+    with TradeDB(path) as db:                       # opening it back-fills and re-arms the trigger
+        assert db.lag_sessions_df().set_index("run_id").loc["r1", "quotes"] == 3
+        db.insert_lag_quotes([_q("r2", 60)])
+        assert db.lag_sessions_df().set_index("run_id").loc["r2"].tolist() == [50, 60, 2]
+
+
+def test_latest_quotes_per_ticker_and_rowid_top_ups(tmp_path):
+    with TradeDB(str(tmp_path / "m.db")) as db:
+        db.insert_lag_quotes([_q("r1", 10), _q("r1", 20), _q("r1", 15, TK1)])
+        m = db.latest_lag_quotes_df([TK0, TK1, "nope"]).set_index("ticker")
+        assert m.loc[TK0, "ts"] == 20 and m.loc[TK1, "ts"] == 15 and "nope" not in m.index
+        first = db.lag_quotes_df("r1", columns=["ts"], after_rowid=0)
+        db.insert_lag_quotes([_q("r1", 30)])
+        more = db.lag_quotes_df("r1", columns=["ts"], after_rowid=int(first["_rowid"].max()))
+        assert more["ts"].tolist() == [30]

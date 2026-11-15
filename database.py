@@ -316,10 +316,64 @@ class TradeDB:
             if col not in lag_cols:
                 with self.conn:
                     self.conn.execute(f"ALTER TABLE lag_quotes ADD COLUMN {col} {kind}")
+        triggers = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+        if "lag_sessions_upkeep" not in triggers:
+            self.migrate_lag_sessions()
+        if "lag_minute_asks_upkeep" not in triggers:
+            self.migrate_lag_minute_asks()
         signal_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(copy_signals)")}
         if "polyus_ticker" not in signal_cols:  # databases created before the Polymarket US leg
             with self.conn:
                 self.conn.execute("ALTER TABLE copy_signals ADD COLUMN polyus_ticker TEXT")
+
+    def migrate_lag_sessions(self) -> None:
+        """One row per lag session (first / last quote time, quote count), kept current by a trigger on every
+        lag_quotes insert, so listing sessions doesn't scan millions of quotes (14s+ for 7M rows). Created and
+        back-filled in one transaction, so no insert is missed; the trigger also covers older code still writing.
+        On a big DB this holds the write lock for a while: deploy.sh runs it before restarting the services."""
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute("CREATE TABLE IF NOT EXISTS lag_sessions (run_id TEXT PRIMARY KEY, start REAL, "
+                              "last REAL, quotes INTEGER NOT NULL DEFAULT 0)")
+            self.conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS lag_sessions_upkeep AFTER INSERT ON lag_quotes BEGIN "
+                "INSERT INTO lag_sessions (run_id, start, last, quotes) VALUES (NEW.run_id, NEW.ts, NEW.ts, 1) "
+                "ON CONFLICT(run_id) DO UPDATE SET start = MIN(start, excluded.start), "
+                "last = MAX(last, excluded.last), quotes = quotes + 1; END")
+            self.conn.execute("INSERT OR REPLACE INTO lag_sessions (run_id, start, last, quotes) "
+                              "SELECT run_id, MIN(ts), MAX(ts), COUNT(*) FROM lag_quotes GROUP BY run_id")
+
+    MINUTE_ASK_COLS = ("run_id", "ts", "event_id", "fair_prob", "poly_spread", "kalshi_ask", "edge", "match_title",
+                       "side")
+
+    def migrate_lag_minute_asks(self) -> None:
+        """The every-ask sample (first in-play quote with a Kalshi ask per market per minute), kept by a trigger so
+        reading it doesn't scan every quote (5.5s for 1.5M tennis quotes on the server, growing daily)."""
+        cols = ", ".join(self.MINUTE_ASK_COLS)
+        new = ", ".join(f"NEW.{c}" for c in self.MINUTE_ASK_COLS)
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS lag_minute_asks (ticker TEXT NOT NULL, minute INTEGER NOT NULL, run_id TEXT, "
+                "ts REAL, event_id TEXT, fair_prob REAL, poly_spread REAL, kalshi_ask REAL, edge REAL, match_title TEXT, "
+                "side TEXT, PRIMARY KEY (ticker, minute))")
+            self.conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS lag_minute_asks_upkeep AFTER INSERT ON lag_quotes "
+                "WHEN NEW.in_play = 1 AND NEW.kalshi_ask IS NOT NULL BEGIN "
+                f"INSERT OR IGNORE INTO lag_minute_asks (ticker, minute, {cols}) "
+                f"VALUES (NEW.ticker, CAST(NEW.ts / 60 AS INTEGER), {new}); END")
+            self.conn.execute(
+                f"INSERT OR IGNORE INTO lag_minute_asks (ticker, minute, {cols}) "
+                f"SELECT ticker, CAST(ts / 60 AS INTEGER), {cols} FROM lag_quotes "
+                "WHERE in_play = 1 AND kalshi_ask IS NOT NULL ORDER BY rowid")
+
+    def rebuild_lag_sessions(self) -> None:
+        """Recount lag_sessions from lag_quotes. Only needed after quotes are edited in place (tests, repairs): the
+        trigger tracks inserts."""
+        with self.conn:
+            self.conn.execute("DELETE FROM lag_sessions")
+            self.conn.execute("INSERT INTO lag_sessions (run_id, start, last, quotes) "
+                              "SELECT run_id, MIN(ts), MAX(ts), COUNT(*) FROM lag_quotes GROUP BY run_id")
 
     def insert(self, trade: PaperTrade) -> str:
         row = trade.model_dump()
@@ -469,35 +523,38 @@ class TradeDB:
 
     def lag_minute_asks_df(self, since_ts: float | None = None) -> pd.DataFrame:
         """The first in-play quote with a Kalshi ask per market per minute, with the market's cached result: the
-        every-ask sample (quotes repeat every tick, so one a minute). Small even for weeks of quotes."""
-        where = "in_play = 1 AND kalshi_ask IS NOT NULL" + (" AND ts >= ?" if since_ts is not None else "")
+        every-ask sample (quotes repeat every tick, so one a minute). Read from lag_minute_asks (trigger-kept)."""
+        where = " WHERE a.ts >= ?" if since_ts is not None else ""
         return pd.read_sql_query(
-            "SELECT q.run_id, q.ts, q.ticker, q.event_id, q.fair_prob, q.poly_spread, q.kalshi_ask, q.edge, "
-            "q.match_title, q.side, r.result FROM lag_quotes q "
-            f"JOIN (SELECT MIN(rowid) AS rid FROM lag_quotes WHERE {where} GROUP BY ticker, CAST(ts / 60 AS INTEGER)) m "
-            "ON q.rowid = m.rid LEFT JOIN market_results r ON r.ticker = q.ticker",
-            self.conn, params=[since_ts] if since_ts is not None else [])
+            "SELECT a.run_id, a.ts, a.ticker, a.event_id, a.fair_prob, a.poly_spread, a.kalshi_ask, a.edge, "
+            f"a.match_title, a.side, r.result FROM lag_minute_asks a LEFT JOIN market_results r ON r.ticker = a.ticker"
+            f"{where} ORDER BY a.ts", self.conn, params=[since_ts] if since_ts is not None else [])
 
     def lag_sessions_df(self) -> pd.DataFrame:
         """One row per lagtrader session: first and last quote time, quote count. Cheap next to loading quotes."""
-        return pd.read_sql_query("SELECT run_id, MIN(ts) AS start, MAX(ts) AS last, COUNT(*) AS quotes FROM lag_quotes "
-                                 "GROUP BY run_id ORDER BY start", self.conn)
+        return pd.read_sql_query("SELECT run_id, start, last, quotes FROM lag_sessions WHERE quotes > 0 ORDER BY start",
+                                 self.conn)
 
     def latest_lag_quotes_df(self, tickers: list[str]) -> pd.DataFrame:
         """The newest logged quote for each of `tickers`, across every session (marks positions from older days)."""
         if not tickers:
             return pd.DataFrame(columns=["ticker", "ts", "fair_prob", "kalshi_bid", "kalshi_ask"])
-        marks = ", ".join("?" * len(tickers))
-        return pd.read_sql_query(
-            f"SELECT q.ticker, q.ts, q.fair_prob, q.kalshi_bid, q.kalshi_ask FROM lag_quotes q "
-            f"JOIN (SELECT ticker, MAX(ts) AS ts FROM lag_quotes WHERE ticker IN ({marks}) GROUP BY ticker) m "
-            f"ON q.ticker = m.ticker AND q.ts = m.ts", self.conn, params=tickers).drop_duplicates("ticker")
+        # One index lookup per ticker: a GROUP BY over the IN list scanned far more (8.5s for 481 tickers).
+        rows = [self.conn.execute("SELECT ticker, ts, fair_prob, kalshi_bid, kalshi_ask FROM lag_quotes "
+                                  "WHERE ticker = ? ORDER BY ts DESC LIMIT 1", (t,)).fetchone() for t in tickers]
+        return pd.DataFrame([dict(r) for r in rows if r is not None],
+                            columns=["ticker", "ts", "fair_prob", "kalshi_bid", "kalshi_ask"])
 
     def lag_quotes_df(self, run_id: str | None = None, since_ts: float | None = None,
-                      columns: Sequence[str] | None = None) -> pd.DataFrame:
+                      columns: Sequence[str] | None = None, after_rowid: int | None = None) -> pd.DataFrame:
         """Logged quotes, optionally one session, only rows at or after `since_ts`, and only `columns`.
-        A busy day is ~800k rows, so the dashboard asks for a window and the columns it shows."""
+        A busy day is ~800k rows, so the dashboard asks for a window and the columns it shows.
+        `after_rowid`: only rows inserted after that one (quotes are append-only), returned with a `_rowid`
+        column, so a reader can top up what it already holds instead of reloading."""
         where, params = [], []
+        if after_rowid is not None:
+            where.append("rowid > ?")
+            params.append(after_rowid)
         if run_id is not None:
             where.append("run_id = ?")
             params.append(run_id)
@@ -505,6 +562,8 @@ class TradeDB:
             where.append("ts >= ?")
             params.append(since_ts)
         cols = ", ".join(columns) if columns else "*"
+        if after_rowid is not None:
+            cols = "rowid AS _rowid, " + cols
         sql = f"SELECT {cols} FROM lag_quotes" + (f" WHERE {' AND '.join(where)}" if where else "")
         # Chunked: one-shot read_sql_query peaked at 5x the frame's size (1.1 GB for a 211 MB session).
         chunks = list(pd.read_sql_query(sql, self.conn, params=params, chunksize=50_000))

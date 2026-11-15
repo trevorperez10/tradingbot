@@ -349,6 +349,7 @@ def test_lag_tab_reads_the_db_with_the_newest_quotes(monkeypatch, tmp_path):
     with TradeDB(str(tmp_path / "lag_trades.db")) as db:      # push the local session an hour back
         db.conn.execute("UPDATE lag_quotes SET ts = ts - 3600")
         db.conn.commit()
+        db.rebuild_lag_sessions()
     lag_db(str(tmp_path / "lag_trades_server.db"), run="server-1")
     at = app(monkeypatch, str(tmp_path / "paper_trades.db"))
     assert not at.exception
@@ -372,6 +373,7 @@ def test_lag_tab_totals_every_session(monkeypatch, tmp_path):
     with TradeDB(path) as db:                                  # day 1 an hour earlier, its fill settled (won)
         db.conn.execute("UPDATE lag_quotes SET ts = ts - 3600")
         db.conn.commit()
+        db.rebuild_lag_sessions()
         db.settle(db.trades_df().trade_id.iloc[0], True, datetime.now(timezone.utc))
     lag_db(path, run="day-2")
     at = app(monkeypatch, path)
@@ -399,6 +401,7 @@ def test_default_view_counts_only_sessions_since_the_rule_change(monkeypatch, tm
         db.conn.execute("UPDATE lag_quotes SET ts = ts - (? - ?) - 86400", (db.conn.execute(
             "SELECT MAX(ts) FROM lag_quotes").fetchone()[0], RULES_SINCE))
         db.conn.commit()
+        db.rebuild_lag_sessions()
         db.settle(db.trades_df().trade_id.iloc[0], False, datetime.now(timezone.utc))   # lost under the old rules
     lag_db(path, run="new-rules")
     at = app(monkeypatch, path)
@@ -424,6 +427,7 @@ def _age_quotes(path, minutes):
     with TradeDB(path) as db:
         db.conn.execute("UPDATE lag_quotes SET ts = ts - ?", (minutes * 60,))
         db.conn.commit()
+        db.rebuild_lag_sessions()
 
 
 def test_quiet_period_with_a_live_heartbeat_says_running(monkeypatch, tmp_path):
@@ -498,3 +502,18 @@ def test_tennis_tab_shows_both_strategies_and_the_every_ask_tests(monkeypatch, t
     # the esports Lag test tab still reads lag.db, not the tennis DB
     m = {x.label: x.value for x in at.metric}
     assert m["Quotes logged"] == "80"
+
+
+def test_quote_window_tops_up_and_trims(tmp_path):
+    import dashboard
+    path = str(tmp_path / "w.db")
+    row = lambda ts: dict(run_id="r", ts=ts, ticker="T", event_id="e", outcome_index=0, in_play=1, fair_prob=0.5,
+                          poly_spread=0.01, kalshi_ask=0.48, ask_size=1, kalshi_bid=0.46, edge=0.01)
+    with TradeDB(path) as db:
+        db.insert_lag_quotes([row(t) for t in (0, 10, 20)])
+    w = dashboard.QuoteWindow()
+    assert w.get(path, "r", 5)["ts"].tolist() == [10, 20]
+    with TradeDB(path) as db:
+        db.insert_lag_quotes([row(30)])
+    assert w.get(path, "r", 15)["ts"].tolist() == [20, 30]       # only the new row was read; older ones trimmed
+    assert w.get(path, "r", 0)["ts"].tolist() == [0, 10, 20, 30]  # a longer window reloads

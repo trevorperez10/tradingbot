@@ -15,6 +15,8 @@ import glob
 import io
 import os
 import sqlite3
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -78,13 +80,49 @@ LAG_VIEW_COLS = ("run_id", "ts", "ticker", "event_id", "outcome_index", "in_play
 WINDOWS = {"Last 30 min": 1800.0, "Last 2 hours": 7200.0, "Last 4 hours": 14400.0}
 
 
-@st.cache_resource(ttl=5, show_spinner=False, max_entries=1)
-def load_lag_quotes(path: str, run_id: str, since_ts: float | None, mtime: float) -> pd.DataFrame:
-    """One session's quotes from `since_ts` on. cache_resource keeps a single shared frame (cache_data copies it on
-    every read and kept two windows, which pushed a 6-hour load past the server's 900 MB cap). Callers must not
-    modify the returned frame in place."""
-    with TradeDB(path) as db:
-        return db.lag_quotes_df(run_id, since_ts=since_ts, columns=LAG_VIEW_COLS)
+class QuoteWindow:
+    """One session's quotes from `since` on, held in memory and topped up with only the rows logged since the last
+    read. Reloading the whole window on every refresh took ~5s for 2 busy hours (265k rows), and the DB changes
+    every 15s, so every page load paid it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.frame: pd.DataFrame | None = None
+        self.since: float | None = None
+        self.last_rowid = 0
+
+    def get(self, path: str, run_id: str, since: float | None) -> pd.DataFrame:
+        with self.lock, TradeDB(path) as db:
+            if self.frame is None or (since or 0) < (self.since or 0) - 1:     # first read, or a longer window
+                db.conn.execute("BEGIN")          # one snapshot: the frame and its last rowid agree
+                try:
+                    frame = db.lag_quotes_df(run_id, since_ts=since, columns=LAG_VIEW_COLS)
+                    self.last_rowid = db.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM lag_quotes").fetchone()[0]
+                finally:
+                    db.conn.commit()
+            else:
+                new = db.lag_quotes_df(run_id, columns=LAG_VIEW_COLS, after_rowid=self.last_rowid)
+                if len(new):
+                    self.last_rowid = int(new["_rowid"].max())
+                    frame = pd.concat([self.frame, new.drop(columns="_rowid")], ignore_index=True)
+                else:
+                    frame = self.frame
+            if since is not None and len(frame) and frame["ts"].iloc[0] < since:
+                frame = frame[frame["ts"] >= since].reset_index(drop=True)
+            self.frame, self.since = frame, since
+            return frame
+
+
+@st.cache_resource(show_spinner=False, max_entries=1)
+def _quote_window(path: str, run_id: str) -> QuoteWindow:
+    return QuoteWindow()
+
+
+def load_lag_quotes(path: str, run_id: str, since_ts: float | None, mtime: float | None = None) -> pd.DataFrame:
+    """One session's quotes from `since_ts` on. One shared frame (cache_resource, a single entry: cache_data copies
+    frames on every read, which pushed a 6-hour load past the server's 900 MB cap). Callers must not modify the
+    returned frame in place."""
+    return _quote_window(path, run_id).get(path, run_id, since_ts)
 
 
 @st.cache_data(ttl=5, show_spinner=False, max_entries=2)
@@ -1066,6 +1104,15 @@ def tennis_db() -> str | None:
 
 
 @st.cache_data(ttl=5, show_spinner=False, max_entries=2)
+def load_tennis_asks(path: str) -> pd.DataFrame:
+    """The every-ask sample (a trigger-kept table, cheap to read). Refreshed once a minute, not on every flush."""
+    with TradeDB(path) as db:
+        return db.lag_minute_asks_df()
+
+
+load_tennis_asks = st.cache_data(ttl=60, show_spinner=False, max_entries=2)(load_tennis_asks)
+
+
 def load_tennis(path: str, mtime: float) -> dict:
     """Everything the Tennis tab shows. All small: fills, sessions, one in-play ask per market per minute, and the
     latest session's last 2 minutes of quotes for the board."""
@@ -1077,7 +1124,7 @@ def load_tennis(path: str, mtime: float) -> dict:
         if len(sessions):
             last = sessions.iloc[-1]
             board = db.lag_quotes_df(last["run_id"], since_ts=last["last"] - LIVE_WINDOW_S, columns=LAG_VIEW_COLS)
-        return {"sessions": sessions, "trades": db.trades_df(), "asks": db.lag_minute_asks_df(),
+        return {"sessions": sessions, "trades": db.trades_df(),
                 "beat": beat.iloc[0].to_dict() if len(beat) else None, "board": board}
 
 
@@ -1130,7 +1177,8 @@ def tennis_view(path: str | None) -> None:
                 "`DASHBOARD_TENNIS_DB`), or run `python lagtrader.py --sport tennis --db lag_tennis.db --favourites`.")
         return
     d = load_tennis(path, db_mtime(path))
-    sessions, trades, asks, beat, board = d["sessions"], d["trades"], d["asks"], d["beat"], d["board"]
+    sessions, trades, beat, board = d["sessions"], d["trades"], d["beat"], d["board"]
+    asks = load_tennis_asks(path)
     if sessions.empty:
         st.info(f"`{Path(path).name}` has no tennis quotes yet.")
         return
@@ -1241,8 +1289,25 @@ def tennis_view(path: str | None) -> None:
 # Page
 # --------------------------------------------------------------------------
 
+@contextlib.contextmanager
+def timed(name: str):
+    """DASHBOARD_PROFILE=1 prints how long each part of a page run took (stderr / the service journal)."""
+    if not os.environ.get("DASHBOARD_PROFILE"):
+        yield
+        return
+    t0 = time.perf_counter()
+    yield
+    print(f"[dashboard] {name}: {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
+
+
 def page(path: str, selected: list[str] | None) -> None:
-    data = load(path, db_mtime(path))
+    with timed("page total"):
+        _page(path, selected)
+
+
+def _page(path: str, selected: list[str] | None) -> None:
+    with timed("load main db"):
+        data = load(path, db_mtime(path))
     trades, runs = data["trades"], data["runs"]
     if selected is not None:
         trades = trades[trades["run_id"].isin(selected)]
@@ -1250,10 +1315,11 @@ def page(path: str, selected: list[str] | None) -> None:
     st.caption(f"`{Path(path).name}` · {trades['run_id'].nunique()} run(s) · {len(trades):,} trades")
     lag_tab, tennis_tab, compare, perf, trade_tab, feed_tab, cov = st.tabs(
         ["Lag test", "Tennis", "Kalshi vs books", "Performance", "Trades", "Live feed", "Coverage & matcher"])
-    with tennis_tab:
+    with tennis_tab, timed("tennis tab"):
         tennis_view(tennis_db())
-    with lag_tab:
-        lag_path = lag_db(path)
+    with lag_tab, timed("lag tab"):
+        with timed("lag_db pick"):
+            lag_path = lag_db(path)
         if lag_path is None:
             lag_view(pd.DataFrame(), pd.DataFrame(), lambda run, since: pd.DataFrame())
         else:
@@ -1262,20 +1328,26 @@ def page(path: str, selected: list[str] | None) -> None:
                            f"sidebar picks `{Path(path).name}` for the other tabs). Refresh the server copy with "
                            "`deploy/pull_db.sh root@HOST`.")
             mtime = db_mtime(lag_path)
-            sessions, lag_trades, beat, shadow_orders = load_lag(lag_path, mtime)
-            lag_view(sessions, lag_trades, lambda run, since: load_lag_quotes(lag_path, run, since, mtime), path=lag_path,
+            with timed("load_lag"):
+                sessions, lag_trades, beat, shadow_orders = load_lag(lag_path, mtime)
+
+            def quotes(run, since):
+                with timed("quote window"):
+                    return load_lag_quotes(lag_path, run, since, mtime)
+            lag_view(sessions, lag_trades, quotes, path=lag_path,
                      load_marks=lambda tickers: load_lag_marks(lag_path, tuple(tickers), mtime), beat=beat)
             shadow_view(shadow_orders)
-    with compare:
-        compare_view(data["quotes"])
-    with perf:
-        performance(trades, runs)
-    with trade_tab:
-        trades_view(trades, runs)
-    with feed_tab:
-        feed_view(data["feed"], data["scans"], data["results"])
-    with cov:
-        coverage_view(data["scans"], data["results"])
+    with timed("other tabs"):
+        with compare:
+            compare_view(data["quotes"])
+        with perf:
+            performance(trades, runs)
+        with trade_tab:
+            trades_view(trades, runs)
+        with feed_tab:
+            feed_view(data["feed"], data["scans"], data["results"])
+        with cov:
+            coverage_view(data["scans"], data["results"])
 
 
 def main() -> None:

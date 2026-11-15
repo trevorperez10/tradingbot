@@ -29,6 +29,12 @@ ssh "$TARGET" "set -e; cd $APP
   .venv/bin/pip install -q -U pip
   .venv/bin/pip install -q -r requirements.txt"
 
+echo "== database migrations (one-time back-fills hold the write lock; the running bot retries its writes)"
+ssh "$TARGET" "set -e; cd $APP
+  for db in /var/lib/tradingbot/lag_trades.db /var/lib/tradingbot/lag_tennis.db; do
+    [ -f \$db ] && sudo -u bot .venv/bin/python -c \"import sys; from database import TradeDB; TradeDB(sys.argv[1]).close()\" \$db
+  done; true"
+
 echo "== service"
 ssh "$TARGET" "set -e
   sudo cp $APP/deploy/lagtrader.service $APP/deploy/lagtrader-settle.service $APP/deploy/lagtrader-settle.timer \

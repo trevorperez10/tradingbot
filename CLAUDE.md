@@ -508,6 +508,16 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
   **When the live bot's rules change again, update `RULES_SINCE` / `RULES_LABEL` in dashboard.py** so the default
   view resets with them. **All sessions** covers every session; older fills are marked by their market's last quote
   (`latest_lag_quotes_df`). In both group views the board, stretches and chart are the current session.
+- **Dashboard speed** (Nov 15 2026, 7.4M quotes): listing sessions with a GROUP BY over lag_quotes took 14s, and the
+  dashboard redid it on every 15s flush. Now `lag_sessions` (run_id, start, last, quotes) is kept by the SQLite
+  trigger `lag_sessions_upkeep` on every lag_quotes insert (so any writer, old code included, keeps it current);
+  `TradeDB` creates and back-fills it in one transaction when the trigger is missing, and `deploy.sh` runs that
+  before restarting services. Edit quotes in place only with `rebuild_lag_sessions()` after. Position marks use
+  one index lookup per ticker (8.5s -> 0.2s). The Lag test quote window is a `QuoteWindow` held in memory and
+  topped up by rowid (`lag_quotes_df(after_rowid=)`) instead of reloaded (6s -> 0.2s a refresh; the first load of
+  a session still takes a few seconds). The every-ask sample (`lag_minute_asks`: first in-play quote with a
+  Kalshi ask per market per minute) is kept by a second trigger, `lag_minute_asks_upkeep` (5.5s scan -> instant).
+  `DASHBOARD_PROFILE=1` prints each section's time to stderr; warm page runs on the server were ~0.5s.
 - The DB runs in **WAL mode** (`TradeDB` sets it; it persists) with a 30s busy timeout. Before that, a long dashboard
   read held the lock past the 5s default and crashed the bot with `database is locked` (Nov 10 2026). Now readers
   never block the writer, and `LagQuoteLog.flush` keeps rows and retries on `OperationalError` instead of crashing.
