@@ -98,7 +98,7 @@ Max drawdown is computed on bankroll + cumulative realized P&L in fill order. Mo
 | `copytrader.py` | `backfill` / `rank` / `follow` / `settle` CLI. `CopyFeed` turns leader buys into one-sided `SharpMarket`s, `CopyKalshi` exposes only the copied side's linked market on a venue, `CopySession` runs one unchanged `PaperTrader` per venue (`<run>` Kalshi, `<run>-pmus` Polymarket US) | done + tested; both venues traded in 4-min live checks, no live follow hour yet |
 | `lagtrader.py` | Live paper test: Polymarket CLOB mid as fair value vs batched Kalshi in-play books, PaperTrader with a max-edge cap, every comparison in `lag_quotes`, `--grade` scores fills and the whole quote set | done + tested; first 3-min live check ok |
 | `lag_replay.py` | Offline variant grid over `lag_quotes`: same execution rules as the bot, train/test split by match, pick on train t-stat, report test | done + tested; needs more settled data |
-| `executor.py` | Demo-exchange executor: `DemoTrader` (signed V2 IOC create, balance, fills; demo hosts only), `DemoExecutor` (PaperTrader hook: shadow decides, then the same order goes to demo, logged in `demo_orders`; stop file, daily cap, error breaker, no POST retry), `reconcile`, CLI `check` / `smoke` / `reconcile` | done + tested; not yet run against demo (needs the user's demo key) |
+| `executor.py` | Demo-exchange executor: `DemoTrader` (signed V2 IOC create, balance, fills; demo hosts only), `DemoExecutor` (PaperTrader hook: shadow decides, then the same order goes to demo, logged in `demo_orders`; stop file, daily cap, error breaker, no POST retry), `reconcile`, CLI `check` / `smoke` / `reconcile` | done + tested; **on the server in demo mode since Nov 15 2026** |
 | `shadow.py` | Shadow mode: for each paper signal, the order a live bot would send (Create Order V2, IOC bid), live risk limits, simulated IOC fill on the book at arrival, `shadow_orders` log + settlement. No network code | done + tested; live on the server from Nov 14 2026 |
 | `metrics.py` | Pure pandas: `summarize`, `per_run`, `distribution`, `max_drawdown` | done + tested |
 | `view_logs.py` | Markdown report; `--run`, `--last` filters; `report()` reused by `--seeds` | done + tested |
@@ -603,6 +603,9 @@ read-only rule for the demo exchange only.
 - Server: `lagtrader.service` reads `EnvironmentFile=-/etc/tradingbot/demo.env` and appends `$DEMO_FLAG`; without the
   file the bot is shadow-only. `deploy/enable_demo.sh root@HOST key.pem` (asks for the key id, runs `executor.py
   check`, restarts the bot) / `deploy/disable_demo.sh root@HOST`. `deploy/status.sh` shows demo on/off and orders.
+- **On since Nov 15 2026 ~19:06 UTC** (session f89ff303 on): the user installed an Ed25519 demo key; demo balance
+  $100 (fake). Checked live: signed balance read, a smoke IOC (1 contract at $0.01) returned HTTP 201 with
+  fill_count / remaining_count 0.00 and an order id, and `reconcile` read `/portfolio/fills` cleanly.
 - What to check before live: orders accepted (no 400s from payload shape or price grid), latency, 429 behaviour,
   `reconcile` clean for days, the stop file and breaker work, and no order outside the shadow limits.
 
