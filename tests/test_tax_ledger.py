@@ -52,7 +52,21 @@ def test_build_archives_and_writes_yearly_files(tmp_path):
     assert len(json.loads((tmp_path / "fills.json").read_text())) == 4
     rows = list(csv.DictReader((tmp_path / "ledger-2026.csv").open()))
     assert {x["ticker"] for x in rows} == {T1, T2}
-    summary = list(csv.DictReader((tmp_path / "summary-2026.csv").open()))
-    assert summary[-1]["period"] == "2026" and float(summary[-1]["gain_loss"]) == pytest.approx(0.13 - 2.37)
+    summary = {x["period"]: x for x in csv.DictReader((tmp_path / "summary-2026.csv").open())}
+    assert float(summary["2026"]["gain_loss"]) == pytest.approx(0.13 - 2.37)
     assert [x["ticker"] for x in csv.DictReader((tmp_path / "open-positions.csv").open())] == [T3]
     assert (tmp_path / "checks.txt").read_text() == "no mismatches\n"
+
+
+def test_bot_and_manual_positions_are_told_apart(tmp_path):
+    fills = [dict(f, order_id="bot-1" if f["fill_id"] == "f1" else "me") for f in FILLS]
+    combo = {"ticker": "KXMVECOMBO-X", "event_ticker": "KXMVECOMBO", "market_result": "no", "yes_count_fp": "10.00",
+             "no_count_fp": "0.00", "yes_total_cost_dollars": "2.5000", "no_total_cost_dollars": "0.0000",
+             "revenue": 0, "settled_time": "2026-11-10T00:00:00Z", "fee_cost": "0.0000"}
+    build(tmp_path, fills, SETTLES + [combo], bot_orders={"bot-1"})
+    rows = {x["ticker"]: x for x in csv.DictReader((tmp_path / "ledger-2026.csv").open())}
+    assert rows[T1]["source"] == "bot" and rows[T2]["source"] == "manual"
+    assert rows["KXMVECOMBO-X"]["source"].startswith("manual") and float(rows["KXMVECOMBO-X"]["gain_loss"]) == -2.5
+    summary = {x["period"]: x for x in csv.DictReader((tmp_path / "summary-2026.csv").open())}
+    assert float(summary["2026 bot"]["gain_loss"]) == pytest.approx(0.13)
+    assert float(summary["2026 manual/mixed"]["gain_loss"]) == pytest.approx(-2.37 - 2.5)
