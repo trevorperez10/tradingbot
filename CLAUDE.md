@@ -333,6 +333,18 @@ and the final pass had no failures) into `/var/tmp/lag_esports`:
   books catch up over seconds to minutes. Small gaps on sides Polymarket rates as likely winners are mostly real
   lag; on underdogs a "discount" is mostly Polymarket overrating them. Keep the Polymarket dependency.
 
+Where else could the lag strategy work? (`research/venue_volume.py`, Nov 16 2026; 30 days of match-winner volume,
+Polymarket moneyline $ vs Kalshi contracts × $0.50):
+- The lag needs a market where Polymarket is the venue that leads. Polymarket / Kalshi volume: Dota 2 7.5x, LoL 3.7x,
+  CS2 3.7x, Valorant 1.9x; all four are already traded. Next: EPL 1.3x, China CBA 1.2x, Korea KBL 0.9x, Serie A 0.8x,
+  UCL 0.7x, NBA 0.5x, NHL 0.5x, WTA 0.4x, ATP 0.25x (tennis failed), NFL 0.2x, college football 0.1x, men's college
+  basketball 0.07x, women's college basketball 0.02x, table tennis 0.01x, ITF 0.01x.
+- Kalshi dominates almost every non-esports sport, including table tennis (Kalshi's Russia Liga Pro ~$9M a month,
+  Polymarket ~$70k) and women's college basketball ($33M vs $0.7M). Small esports titles (R6, CoD, Overwatch, MLBB)
+  are under $1M a month on both venues.
+- The only roughly even, non-esports candidates are EPL (deep, efficient books on both) and CBA / KBL basketball
+  (~$40k a match on each). None was backtested.
+
 Per-map version of the lag backtest (`research/maps_collect.py`, `research/maps_lag.py`; Nov 12 2026):
 - Kalshi map-winner series: `KXCS2MAP` (older `KXCSGOMAP`; `KXCS2MAPWINNER` is empty), `KXDOTA2MAP`, `KXLOLMAP`
   ("Game N"), `KXVALORANTMAP`. The event ticker is the match code plus `-N` (`KXCS2GAME-26NOV112330VITFURIA` ->
