@@ -17,4 +17,13 @@ ssh "$TARGET" "set -e
   sqlite3 -readonly -header -column /var/lib/tradingbot/lag_trades.db \"
     SELECT date(created_ts, 'unixepoch') AS day, status, COUNT(*) AS orders, SUM(fill_count > 0) AS with_fills,
            ROUND(AVG(latency_ms)) AS avg_ms FROM demo_orders GROUP BY 1, 2 ORDER BY 1 DESC LIMIT 12;\" 2>/dev/null || true
+  echo; echo \"REAL MONEY: \$( [ -f /etc/tradingbot/live.env ] && echo ON || echo off )\$( [ -f /var/lib/tradingbot/LIVE_STOP ] && echo ', LIVE_STOP file present' )\"
+  sqlite3 -readonly -header -column /var/lib/tradingbot/lag_trades.db \"
+    SELECT date(created_ts, 'unixepoch') AS day, status, COUNT(*) AS orders, SUM(fill_count > 0) AS filled,
+           ROUND(SUM(cost), 2) AS cost, SUM(settled_ts IS NOT NULL) AS settled, ROUND(SUM(pnl), 2) AS pnl,
+           ROUND(AVG(latency_ms)) AS avg_ms FROM live_orders GROUP BY 1, 2 ORDER BY 1 DESC LIMIT 14;
+    SELECT ROUND(COALESCE(SUM(pnl), 0), 2) AS settled_pnl_total, ROUND(SUM(CASE WHEN settled_ts IS NULL THEN cost END), 2)
+           AS open_cost FROM live_orders WHERE fill_count > 0;
+    SELECT datetime(created_ts, 'unixepoch') AS utc, ticker, error FROM live_orders WHERE status != 'accepted'
+           ORDER BY created_ts DESC LIMIT 5;\" 2>/dev/null || true
   echo; df -h /var/lib/tradingbot | tail -1; ls -lh /var/lib/tradingbot/lag_trades.db"

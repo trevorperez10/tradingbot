@@ -246,6 +246,23 @@ def test_lag_tab_shows_board_opportunities_and_fills(monkeypatch, tmp_path):
     assert any("**Trading now:** CS2 (1 match)" in md.value for md in at.markdown)
 
 
+def test_lag_tab_shows_real_money_orders(monkeypatch, tmp_path):
+    path = str(tmp_path / "lag.db")
+    lag_db(path)
+    import time as _time
+    with TradeDB(path) as db:
+        db.insert_live_order(dict(live_id="l1", run_id="lag-1", created_ts=_time.time() - 30, ticker="KXCS2GAME-X-NAVI",
+                                  event_id="poly:0xc1", price=0.48, count=5, status="accepted", fill_count=5,
+                                  avg_fill_price=0.48, fee=0.09, cost=2.49, result="no", pnl=-2.49,
+                                  settled_ts=_time.time()))
+        db.insert_live_order(dict(live_id="l2", run_id="lag-1", created_ts=_time.time() - 10, ticker="KXCS2GAME-X-FUR",
+                                  event_id="poly:0xc1", price=0.50, count=2, status="stopped", error="daily loss $2.49"))
+    at = app(monkeypatch, path)
+    assert not at.exception
+    assert any(s.value == "Real money (tiny live stage)" for s in at.subheader)
+    m = {x.label: x.value for x in at.metric}
+    assert m["Orders sent"] == "1" and m["Filled"] == "100%" and m["Settled P&L"].startswith("-")
+
 def test_lag_tab_pnl_monitor_marks_open_fills(monkeypatch, tmp_path):
     path = str(tmp_path / "lag.db")
     lag_db(path)
@@ -517,3 +534,4 @@ def test_quote_window_tops_up_and_trims(tmp_path):
         db.insert_lag_quotes([row(30)])
     assert w.get(path, "r", 15)["ts"].tolist() == [20, 30]       # only the new row was read; older ones trimmed
     assert w.get(path, "r", 0)["ts"].tolist() == [0, 10, 20, 30]  # a longer window reloads
+

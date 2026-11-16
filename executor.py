@@ -1,8 +1,10 @@
-"""Demo-exchange executor: sends the lag bot's shadow orders to Kalshi's DEMO exchange (fake money).
+"""Exchange executor: sends the lag bot's shadow orders to Kalshi's DEMO exchange (fake money) or, for the tiny
+real-money stage, to production.
 
-This is the only module in the repo that may place orders, and it can only reach Kalshi's demo hosts
-(`DEMO_HOSTS`): any other base URL raises at construction. Going live would need a separate, deliberate change by
-the user (CLAUDE.md, "Rules"). Credentials are demo-only environment variables, never the production key:
+This is the only module in the repo that may place orders. `DemoTrader` can only reach Kalshi's demo hosts
+(`DEMO_HOSTS`); `LiveTrader` only production (`PROD_HOSTS`), and only when constructed with `real_money=True`, which
+`lagtrader.py --real-money` alone passes. The user decided on Nov 16 2026 to start a tiny real-money stage
+($150 account, CLAUDE.md "Rules"); `LiveLimits` holds its hard caps. Demo credentials:
 
     KALSHI_DEMO_API_KEY            the demo API key id (created at https://demo.kalshi.co, separate from production)
     KALSHI_DEMO_PRIVATE_KEY_PATH   its PEM file (or KALSHI_DEMO_PRIVATE_KEY with the PEM text)
@@ -11,6 +13,12 @@ the user (CLAUDE.md, "Rules"). Credentials are demo-only environment variables, 
     python executor.py smoke TICKER                # one 1-contract IOC bid at $0.01 on demo (won't fill): order path
     python executor.py reconcile [--db lag_trades.db]   # demo fills vs what demo_orders recorded
     python lagtrader.py --shadow --demo ...        # the bot: every shadow "would_send" is also sent to demo
+
+Real money (production; credentials KALSHI_LIVE_API_KEY + KALSHI_LIVE_PRIVATE_KEY_PATH, installed by the user):
+
+    python executor.py check --real-money          # signed read: real balance (no order)
+    python executor.py reconcile --real-money      # real fills vs live_orders
+    python lagtrader.py --shadow --real-money ...  # every shadow "would_send" goes to production, within LiveLimits
 
 How it decides: `ShadowExecutor` (shadow.py) makes every decision with the live limits. For each `would_send` this
 sends the same Create Order (V2) body (IOC bid, `client_order_id` "demo-..."), and logs the HTTP status, order id,
@@ -44,6 +52,7 @@ from urllib.parse import urlparse
 
 import requests
 
+import engine
 from database import TradeDB
 from kalshi_client import KalshiAuth, KalshiAuthError, KalshiRestClient
 from shadow import ShadowExecutor
@@ -52,6 +61,8 @@ log = logging.getLogger(__name__)
 
 DEMO_BASE = "https://external-api.demo.kalshi.co/trade-api/v2"
 DEMO_HOSTS = frozenset({"external-api.demo.kalshi.co", "demo-api.kalshi.co"})
+PROD_BASE = "https://api.elections.kalshi.com/trade-api/v2"
+PROD_HOSTS = frozenset({"api.elections.kalshi.com"})
 ORDER_PATH = "/portfolio/events/orders"          # Create Order (V2); the v1 /portfolio/orders writes return 410
 
 
@@ -69,6 +80,24 @@ def demo_auth_from_env() -> KalshiAuth:
     return KalshiAuth.from_pem(key_id, Path(path).expanduser().read_bytes() if path else pem)
 
 
+def live_auth_from_env() -> KalshiAuth:
+    """Production credentials for the real-money stage. Deliberately separate names from KALSHI_API_KEY (read-only
+    market data elsewhere in the repo), so a read key in the environment never becomes an order key by accident."""
+    key_id = os.environ.get("KALSHI_LIVE_API_KEY", "")
+    path = os.environ.get("KALSHI_LIVE_PRIVATE_KEY_PATH", "")
+    pem = os.environ.get("KALSHI_LIVE_PRIVATE_KEY", "")
+    if not key_id or not (path or pem):
+        raise KalshiAuthError("set KALSHI_LIVE_API_KEY and KALSHI_LIVE_PRIVATE_KEY_PATH (production key from kalshi.com)")
+    return KalshiAuth.from_pem(key_id, Path(path).expanduser().read_bytes() if path else pem)
+
+
+def require_live(base_url: str) -> str:
+    host = urlparse(base_url).hostname or ""
+    if urlparse(base_url).scheme != "https" or host not in PROD_HOSTS:
+        raise NotDemoError(f"refusing {base_url!r}: real-money orders go only to {sorted(PROD_HOSTS)}")
+    return base_url.rstrip("/")
+
+
 def require_demo(base_url: str) -> str:
     host = urlparse(base_url).hostname or ""
     if urlparse(base_url).scheme != "https" or host not in DEMO_HOSTS:
@@ -82,6 +111,9 @@ class DemoTrader:
     def __init__(self, auth: KalshiAuth, base_url: str = DEMO_BASE, session: requests.Session | None = None,
                  timeout: float = 5.0):
         self.base_url = require_demo(base_url)
+        self._setup(auth, session, timeout)
+
+    def _setup(self, auth: KalshiAuth, session: requests.Session | None, timeout: float) -> None:
         self.base_path = urlparse(self.base_url).path
         self.auth, self.timeout = auth, timeout
         self.session = session or requests.Session()
@@ -109,6 +141,17 @@ class DemoTrader:
         return self.reader._paginate("/portfolio/fills", "fills", auth_required=True, min_ts=min_ts, limit=1000)
 
 
+class LiveTrader(DemoTrader):
+    """The same calls against PRODUCTION (real money). Needs `real_money=True` spelled out by the caller."""
+
+    def __init__(self, auth: KalshiAuth, *, real_money: bool, session: requests.Session | None = None,
+                 timeout: float = 5.0):
+        if real_money is not True:
+            raise NotDemoError("LiveTrader sends real-money orders: construct it with real_money=True")
+        self.base_url = require_live(PROD_BASE)
+        self._setup(auth, session, timeout)
+
+
 @dataclass(frozen=True)
 class DemoLimits:
     max_orders_per_day: int = 300
@@ -118,6 +161,7 @@ class DemoLimits:
 
 class DemoExecutor:
     """PaperTrader `on_execute` hook: the shadow decision first, then the same order on demo."""
+    prefix = "demo"
 
     def __init__(self, shadow: ShadowExecutor, trader: DemoTrader, db: TradeDB, limits: DemoLimits = DemoLimits(),
                  clock: Callable[[], float] = time.time):
@@ -135,11 +179,11 @@ class DemoExecutor:
         if row.get("status") != "would_send":
             return row
         body = json.loads(row["payload"])
-        body["client_order_id"] = f"demo-{row['run_id']}-{row['order_id'][:12]}"
+        body["client_order_id"] = f"{self.prefix}-{row['run_id']}-{row['order_id'][:12]}"
         rec = {"demo_id": uuid.uuid4().hex, "shadow_order_id": row["order_id"], "run_id": row["run_id"],
                "created_ts": self.clock(), "ticker": body["ticker"], "client_order_id": body["client_order_id"],
                "price": float(body["price"]), "count": float(body["count"]), "request": json.dumps(body)}
-        reason = self._blocked()
+        reason = self._blocked(body, row)
         if reason:
             rec.update(status="stopped", error=reason)
             return self._save(rec, row)
@@ -153,6 +197,8 @@ class DemoExecutor:
             rec.update(status="accepted", order_id=data.get("order_id"),
                        fill_count=_num(data.get("fill_count")), remaining_count=_num(data.get("remaining_count")),
                        avg_fill_price=_num(data.get("average_fill_price")), avg_fee=_num(data.get("average_fee_paid")))
+            rec["event_id"] = row.get("event_id")
+            rec.update(fill_cost(rec))
         else:
             self.errors_in_row += 1
             err = data.get("error")
@@ -162,7 +208,7 @@ class DemoExecutor:
                 log.error("demo sending halted: %s", self.halted)
         return self._save(rec, row)
 
-    def _blocked(self) -> str | None:
+    def _blocked(self, body: dict, row: dict) -> str | None:
         if self.halted:
             return f"halted: {self.halted}"
         if os.path.exists(self.limits.stop_file):
@@ -177,6 +223,100 @@ class DemoExecutor:
         return {**shadow_row, "demo": rec}
 
 
+def fill_cost(rec: dict) -> dict:
+    """Dollars paid for an accepted IOC: contracts x average price, plus the fee (Kalshi's `average_fee_paid` is per
+    contract; without it, the fee formula at the average price). `reconcile` checks it against the fills' fee_cost."""
+    n, px = rec.get("fill_count") or 0.0, rec.get("avg_fill_price") or rec.get("price") or 0.0
+    if n <= 0:
+        return {"fee": 0.0, "cost": 0.0}
+    fee = n * rec["avg_fee"] if rec.get("avg_fee") is not None else engine.kalshi_taker_fee(px, int(round(n)))
+    return {"fee": round(fee, 4), "cost": round(n * px + fee, 4)}
+
+
+@dataclass(frozen=True)
+class LiveLimits:
+    """Hard caps for the tiny real-money stage, checked on real fills on top of every shadow limit."""
+    max_order_usd: float = 5.25        # price x count + fee of the order as sent (shadow sizes to $5)
+    max_match_usd: float = 20.0        # real cost open on one match, both teams
+    max_open_usd: float = 100.0        # real cost not yet settled (+ the worst case of orders whose fate is unknown)
+    max_daily_loss: float = 20.0       # settled real P&L since 00:00 UTC; at or below -this, no orders until tomorrow
+    max_total_loss: float = 50.0       # settled real P&L since the stage began; at or below -this, stop for good
+    max_price: float = 0.97
+    max_orders_per_day: int = 100
+    max_consecutive_errors: int = 3
+    stop_file: str = "/var/lib/tradingbot/LIVE_STOP"
+
+
+class LiveExecutor(DemoExecutor):
+    """Real money. Same hook as DemoExecutor (the shadow decides), logged in `live_orders`, with LiveLimits checked
+    against the real fills before every send."""
+    prefix = "live"
+
+    def __init__(self, shadow: ShadowExecutor, trader: LiveTrader, db: TradeDB, limits: LiveLimits = LiveLimits(),
+                 clock: Callable[[], float] = time.time):
+        if not isinstance(trader, LiveTrader):
+            raise TypeError("LiveExecutor needs a LiveTrader")
+        super().__init__(shadow, trader, db, limits, clock)
+
+    def sent_today(self) -> int:
+        return self.db.live_orders_sent_since(self._day_start())
+
+    def _day_start(self) -> float:
+        return datetime.fromtimestamp(self.clock(), timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+    def _blocked(self, body: dict, row: dict) -> str | None:
+        reason = super()._blocked(body, row)
+        if reason:
+            return reason
+        L = self.limits
+        total = self.db.live_settled_pnl()
+        if total <= -L.max_total_loss:
+            self.halted = f"total loss ${-total:.2f} reached the ${L.max_total_loss:.0f} stop"
+            return f"halted: {self.halted}"
+        day = self.db.live_settled_pnl(since_ts=self._day_start())
+        if day <= -L.max_daily_loss:
+            return f"daily loss ${-day:.2f}"
+        try:
+            price, count = float(body["price"]), float(body["count"])
+        except (KeyError, TypeError, ValueError):
+            return "bad order body"
+        if body.get("side") != "bid" or body.get("time_in_force") != "immediate_or_cancel" or body.get("reduce_only"):
+            return "not an IOC buy"
+        if not (0.01 <= price <= L.max_price) or count < 1 or count != int(count):
+            return f"price {price} / count {count} out of range"
+        worst = count * price + engine.fee_per_contract(price) * count + 0.01
+        if worst > L.max_order_usd:
+            return f"order ${worst:.2f} > ${L.max_order_usd:.2f}"
+        open_usd, by_event = self.db.live_open_cost(since_ts=self.clock() - 86400)
+        if open_usd + worst > L.max_open_usd:
+            return f"open ${open_usd:.2f} + ${worst:.2f} > ${L.max_open_usd:.0f}"
+        ev = by_event.get(row.get("event_id"), 0.0)
+        if ev + worst > L.max_match_usd:
+            return f"match ${ev:.2f} + ${worst:.2f} > ${L.max_match_usd:.0f}"
+        return None
+
+    def _save(self, rec: dict, shadow_row: dict) -> dict:
+        rec = {"live_id": rec.pop("demo_id"), "event_id": shadow_row.get("event_id"), **rec}
+        self.db.insert_live_order(rec)
+        self.counts[rec["status"]] = self.counts.get(rec["status"], 0) + 1
+        return {**shadow_row, "live": rec}
+
+
+def settle_live_orders(db: TradeDB, results: dict[str, str | None],
+                       now: Callable[[], float] = time.time) -> tuple[int, float]:
+    """Settle filled real-money orders whose market has a yes/no result. Returns (settled, P&L)."""
+    n, pnl = 0, 0.0
+    for r in db.live_unsettled():
+        res = results.get(r["ticker"])
+        if res not in ("yes", "no"):
+            continue
+        p = (r["fill_count"] if res == "yes" else 0.0) - (r["cost"] or 0.0)
+        db.settle_live_order(r["live_id"], res, round(p, 4), now())
+        n, pnl = n + 1, pnl + p
+    return n, round(pnl, 2)
+
+
 def _num(x) -> float | None:
     try:
         return None if x is None else float(x)
@@ -184,10 +324,11 @@ def _num(x) -> float | None:
         return None
 
 
-def reconcile(db: TradeDB, trader: DemoTrader, since_ts: float | None = None) -> dict:
-    """Demo fills vs demo_orders: per order, contracts the exchange says filled vs what the create response said.
-    Also finds fills for orders logged as `error` (a lost response whose order did go through)."""
-    orders = db.demo_orders_df()
+def reconcile(db: TradeDB, trader: DemoTrader, since_ts: float | None = None, real_money: bool = False) -> dict:
+    """Exchange fills vs the order log (demo_orders, or live_orders with real_money): per order, contracts the
+    exchange says filled vs what the create response said. Also finds fills for orders logged as `error` (a lost
+    response whose order did go through)."""
+    orders = db.live_orders_df() if real_money else db.demo_orders_df()
     if since_ts is not None:
         orders = orders[orders.created_ts >= since_ts]
     start = int(orders.created_ts.min()) - 60 if len(orders) else None
@@ -214,8 +355,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("cmd", choices=["check", "smoke", "reconcile"])
     p.add_argument("ticker", nargs="?")
     p.add_argument("--db", default="lag_trades.db")
+    p.add_argument("--real-money", action="store_true", help="production account (check / reconcile only)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.real_money:
+        if args.cmd == "smoke":
+            p.error("no smoke orders with real money")
+        trader = LiveTrader(live_auth_from_env(), real_money=True)
+        if args.cmd == "check":
+            print(f"PRODUCTION: signed request OK, balance ${trader.balance():,.2f} (real money)")
+            return 0
+        with TradeDB(args.db) as db:
+            print(json.dumps(reconcile(db, trader, real_money=True), indent=2, default=str))
+        return 0
     trader = DemoTrader(demo_auth_from_env())
     if args.cmd == "check":
         print(f"demo exchange: signed request OK, balance ${trader.balance():,.2f} (fake money)")

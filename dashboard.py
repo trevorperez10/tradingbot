@@ -801,6 +801,47 @@ RULES_SINCE = pd.Timestamp("2026-11-12 04:00:00", tz="UTC").timestamp()
 RULES_LABEL = "underdog rule (Nov 12)"
 
 
+@st.cache_data(ttl=5, show_spinner=False)
+def load_live(path: str, mtime: float) -> pd.DataFrame:
+    with TradeDB(path) as db:
+        return db.live_orders_df()
+
+
+def live_view(orders: pd.DataFrame) -> None:
+    """Real-money orders (executor.LiveExecutor): what was sent to Kalshi production, what filled, what it made."""
+    if orders.empty:
+        return
+    st.subheader("Real money (tiny live stage)")
+    st.caption("Orders sent to Kalshi with real money, the same decisions as shadow mode, within hard limits: $5.25 an "
+               "order, $20 a match, $100 open, $20 daily loss, and a $50 total-loss stop. Halt at once with "
+               "`touch /var/lib/tradingbot/LIVE_STOP` on the server.")
+    sent = orders[orders["status"] != "stopped"]
+    ok = orders[orders["status"] == "accepted"]
+    filled = ok[ok["fill_count"].fillna(0) > 0]
+    done = filled[filled["settled_ts"].notna()]
+    row = st.container(horizontal=True, gap="medium")
+    row.metric("Orders sent", len(sent), f"{(orders['status'] == 'error').sum()} errors, "
+               f"{(orders['status'] == 'stopped').sum()} held by limits", delta_color="off", delta_arrow="off")
+    row.metric("Filled", f"{len(filled) / len(ok):.0%}" if len(ok) else "–",
+               f"{filled['fill_count'].sum():.0f} of {ok['count'].sum():.0f} contracts", delta_color="off",
+               delta_arrow="off")
+    row.metric("Spent", f"${filled['cost'].sum():,.2f}",
+               f"${filled.loc[filled['settled_ts'].isna(), 'cost'].sum():,.2f} open", delta_color="off", delta_arrow="off")
+    row.metric("Settled P&L", _cents(done["pnl"].sum()) if len(done) else "–",
+               f"ROI {done['pnl'].sum() / done['cost'].sum():+.1%} on {done['event_id'].nunique()} matches"
+               if len(done) else "nothing settled yet", delta_color="off", delta_arrow="off")
+    recent = orders.sort_values("created_ts", ascending=False).head(50).assign(
+        time=lambda d: pd.to_datetime(d["created_ts"], unit="s", utc=True))
+    st.dataframe(recent[["time", "ticker", "status", "price", "count", "fill_count", "avg_fill_price", "cost",
+                         "latency_ms", "error", "result", "pnl"]], hide_index=True, width="stretch", column_config={
+        "time": st.column_config.DatetimeColumn("Time (UTC)", format="MMM D HH:mm:ss"), "status": "Status",
+        "price": st.column_config.NumberColumn("Limit", format="%.2f"), "count": "Sent", "fill_count": "Filled",
+        "avg_fill_price": st.column_config.NumberColumn("Avg price", format="%.3f"),
+        "cost": st.column_config.NumberColumn("Cost", format="dollar"),
+        "latency_ms": st.column_config.NumberColumn("ms", format="%.0f"), "error": "Error / held by",
+        "result": "Result", "pnl": st.column_config.NumberColumn("P&L", format="dollar")})
+
+
 def shadow_view(orders: pd.DataFrame) -> None:
     """What a live bot would have sent (shadow.py). Nothing is ever sent; fills are simulated against the real book."""
     if orders.empty:
@@ -1336,6 +1377,7 @@ def _page(path: str, selected: list[str] | None) -> None:
                     return load_lag_quotes(lag_path, run, since, mtime)
             lag_view(sessions, lag_trades, quotes, path=lag_path,
                      load_marks=lambda tickers: load_lag_marks(lag_path, tuple(tickers), mtime), beat=beat)
+            live_view(load_live(lag_path, mtime))
             shadow_view(shadow_orders)
     with timed("other tabs"):
         with compare:

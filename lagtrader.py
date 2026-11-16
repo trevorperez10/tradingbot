@@ -541,6 +541,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo-max-orders", type=int, default=300, help="demo sends per UTC day")
     p.add_argument("--demo-stop-file", default="/var/lib/tradingbot/DEMO_STOP",
                    help="if this file exists, nothing is sent to demo")
+    p.add_argument("--real-money", action="store_true",
+                   help="with --shadow: send every 'would_send' order to Kalshi PRODUCTION (real money), within "
+                        "executor.LiveLimits; needs KALSHI_LIVE_API_KEY / KALSHI_LIVE_PRIVATE_KEY_PATH")
+    p.add_argument("--live-max-orders", type=int, default=100, help="real-money sends per UTC day")
+    p.add_argument("--live-stop-file", default="/var/lib/tradingbot/LIVE_STOP",
+                   help="if this file exists, no real-money order is sent")
     p.add_argument("--shadow-bankroll", type=float, default=ShadowLimits.bankroll)
     p.add_argument("--shadow-max-order", type=float, default=ShadowLimits.max_order_usd)
     p.add_argument("--shadow-max-match", type=float, default=ShadowLimits.max_match_usd)
@@ -558,8 +564,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--run", help="limit --grade / --settle to one run id")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    if args.demo and not args.shadow:
-        p.error("--demo needs --shadow: the shadow executor makes every decision")
+    if (args.demo or args.real_money) and not args.shadow:
+        p.error("--demo / --real-money need --shadow: the shadow executor makes every decision")
+    if args.demo and args.real_money:
+        p.error("--demo and --real-money are exclusive")
     games = tuple(args.games or SPORT_GAMES[args.sport])
     if not set(games) <= set(SPORT_GAMES[args.sport]):
         p.error(f"--games {' '.join(games)} aren't all {args.sport}")
@@ -567,6 +575,11 @@ def main(argv: list[str] | None = None) -> int:
     rest = KalshiRestClient(series_tickers=list(TENNIS_KALSHI_SERIES)) if args.sport == "tennis" else KalshiRestClient()
     if args.settle:
         print("settled %d trades, P&L $%+.2f" % settle_live_trades(db, rest, args.run))
+        open_live = [r["ticker"] for r in db.live_unsettled()]
+        if open_live:
+            from executor import settle_live_orders
+            print("settled %d REAL-MONEY orders, P&L $%+.2f" % settle_live_orders(
+                db, fetch_results(db, rest, sorted(set(open_live)))))
         open_shadow = [r["ticker"] for r in db.shadow_unsettled()]
         if open_shadow:
             print("settled %d shadow orders, P&L $%+.2f" % settle_shadow(db, fetch_results(db, rest, sorted(set(open_shadow)))))
@@ -619,6 +632,16 @@ def main(argv: list[str] | None = None) -> int:
         trader.on_execute = demo.on_execute
         print(f"DEMO exchange on ({demo_trader.base_url}): shadow 'would_send' orders are sent there (fake money); "
               f"balance ${demo_trader.balance():,.2f}; stop file {args.demo_stop_file}")
+    live = None
+    if args.real_money:
+        from executor import LiveExecutor, LiveLimits, LiveTrader, live_auth_from_env
+        live_trader = LiveTrader(live_auth_from_env(), real_money=True)
+        live = LiveExecutor(shadow, live_trader, db, LiveLimits(max_orders_per_day=args.live_max_orders,
+                                                                stop_file=args.live_stop_file))
+        trader.on_execute = live.on_execute
+        print(f"REAL MONEY on ({live_trader.base_url}): shadow 'would_send' orders are sent to production within "
+              f"{live.limits}; balance ${live_trader.balance():,.2f}; settled real P&L "
+              f"${db.live_settled_pnl():+.2f}; stop file {args.live_stop_file}")
     print(f"run {trader.run_id}: {len(feed.links)} linked matches, {len(trader.markets)} tradable Kalshi markets now")
     signal.signal(signal.SIGTERM, _interrupt)   # systemd stops services with SIGTERM: flush the log and record the run
     try:
@@ -644,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"favourites: {fav.summary}")
     if shadow is not None:
         print(f"shadow orders: {shadow.counts}")
+    if live is not None:
+        print(f"REAL-MONEY orders: {live.counts}" + (f"; halted: {live.halted}" if live.halted else ""))
     if demo is not None:
         print(f"demo orders: {demo.counts}" + (f"; halted: {demo.halted}" if demo.halted else ""))
     print(f"logged {qlog.logged:,} quotes; feed errors {feed.stats}. Grade later: python lagtrader.py --grade --db {args.db}")

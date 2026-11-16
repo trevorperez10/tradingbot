@@ -10,8 +10,11 @@ WorkingDirectory=/opt/tradingbot
 # --shadow: also log the orders a live bot would send (shadow.py). Nothing is ever sent; no credentials here.
 # Demo exchange (fake money): deploy/enable_demo.sh writes /etc/tradingbot/demo.env with the demo key and
 # DEMO_FLAG=--demo. Without that file $DEMO_FLAG is empty and the bot stays shadow-only (sends nothing).
+# Real money (tiny live stage): deploy/enable_live.sh writes /etc/tradingbot/live.env with the production key and
+# LIVE_FLAG=--real-money (and removes demo.env: the two are exclusive). Halt: touch /var/lib/tradingbot/LIVE_STOP.
 EnvironmentFile=-/etc/tradingbot/demo.env
-ExecStart=/opt/tradingbot/.venv/bin/python -u lagtrader.py --seconds 86400 --db /var/lib/tradingbot/lag_trades.db --shadow $DEMO_FLAG
+EnvironmentFile=-/etc/tradingbot/live.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u lagtrader.py --seconds 86400 --db /var/lib/tradingbot/lag_trades.db --shadow $DEMO_FLAG $LIVE_FLAG
 Restart=always
 RestartSec=30
 # lagtrader turns SIGTERM into a clean stop: buffered quotes are flushed and the run is recorded.

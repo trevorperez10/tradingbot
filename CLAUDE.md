@@ -621,6 +621,33 @@ read-only rule for the demo exchange only.
 - What to check before live: orders accepted (no 400s from payload shape or price grid), latency, 429 behaviour,
   `reconcile` clean for days, the stop file and breaker work, and no order outside the shadow limits.
 
+## Tiny live stage (executor.py, `lagtrader.py --shadow --real-money`)
+
+Stage 3 of the rollout (paper -> shadow -> demo -> **tiny live**). The user decided on Nov 16 2026 to start it before
+the paper t >= 3 bar (paper was t 1.57 on 224 matches, +2.8% vs +2.0% expected; shadow fills 80%), on the backtest
+evidence plus capped downside. Its purpose: real fills, latency and competition for the asks, which paper can't show.
+- `LiveExecutor` wraps `ShadowExecutor` like the demo executor: shadow decides and sizes ($150 bankroll, $5 orders),
+  the same IOC body goes to production (`client_order_id` `live-<run>-<id>`), logged in `live_orders` with the real
+  cost (fill_count x average price + `average_fee_paid` per contract), and settled by `lagtrader.py --settle` (the
+  hourly timer) from Kalshi results.
+- `LiveLimits`, checked on **real** fills before every send, on top of every shadow limit: $5.25 per order as sent,
+  $20 open per match, $100 open in total (orders whose response was lost count at their worst case for 24h), $20
+  settled loss per UTC day, **$50 total settled loss: stops for good** (persisted, survives restarts), 100 orders a
+  day, 3 failed sends in a row halt the session, stop file `/var/lib/tradingbot/LIVE_STOP`, no smoke orders.
+- Fund the Kalshi account with only the stage's money (~$150): the balance is the final cap.
+- Server: `deploy/enable_live.sh root@HOST key` (asks to type REAL MONEY and the Key ID, runs `executor.py check
+  --real-money`, removes the demo key: demo and live are exclusive, restarts the bot) / `deploy/disable_live.sh`.
+  `lagtrader.service` reads `/etc/tradingbot/live.env` (`LIVE_FLAG=--real-money`). `deploy/status.sh` and the
+  dashboard's Lag test tab (Real money section) show orders, fills, cost and P&L.
+- Known handicap: the order goes out after PaperTrader's simulated 1-1.5s latency, then the real round trip
+  (~0.2-0.5s from Nuremberg), so real fills may trail shadow's.
+- **Decision rules, fixed Nov 16 2026 before any real fill:**
+  - Stop the stage if total settled loss reaches $50 (automatic), or if after ~150 matches the real ROI is below the
+    paper ROI over the same period by more than noise explains (about 2 standard errors by match).
+  - Compare real vs shadow fill rate and ROI weekly. A real fill rate far below shadow's (other bots taking the asks)
+    is a finding in itself, not a reason to loosen limits.
+  - Scale above $150 only once paper or live reaches t >= 3 by match, and only by the user's explicit decision.
+
 ## Lag replay (lag_replay.py)
 
 Offline parameter search over `lag_quotes`, instead of extra live bots (they'd see the same prices).
@@ -711,10 +738,13 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
 ## Rules
 
 - Change the math only together with tests. The randomized invariant test in `tests/test_engine.py` covers hard caps, depth and edge.
-- Order placement lives only in `executor.py`, and it may reach only Kalshi's **demo** exchange (`require_demo`;
-  `tests/test_executor.py::test_only_executor_can_place_orders_and_only_on_demo` fails if any other module POSTs to a
-  portfolio endpoint). The user changed the old read-only rule on Nov 14 2026 to allow this demo stage. Real-money
-  trading needs another explicit decision by the user: until then, never add a production order path, and never
-  read production credentials for writes. `kalshi_client.py` and `shadow.py` stay read-only.
+- Order placement lives only in `executor.py`. `DemoTrader` reaches only Kalshi's **demo** exchange (`require_demo`);
+  `LiveTrader` reaches only production (`require_live`) and only when built with `real_money=True`, which only
+  `lagtrader.py --real-money` and `executor.py ... --real-money` do. `tests/test_executor.py::
+  test_only_executor_can_place_orders_and_only_on_demo` enforces all of it. The user decided on **Nov 16 2026** to
+  start the tiny real-money stage (below). Raising any `LiveLimits` cap, or any other real-money path, needs another
+  explicit decision by the user. Never read production credentials for writes outside `live_auth_from_env`
+  (`KALSHI_LIVE_*`, separate from the read-only `KALSHI_API_KEY`), and never send a real order from a dev machine or
+  a test. `kalshi_client.py` and `shadow.py` stay read-only.
 - Judge strategy changes across many seeds (`--seeds 50`), not single runs. Trades on the same match are correlated, so one run is noisy.
 - Mock results are an upper bound. With `--quote-noise 0` the sharp book is the truth. Check changes under `--quote-noise 0.15 --kalshi-lag 10` as well.

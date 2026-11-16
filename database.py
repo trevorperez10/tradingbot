@@ -157,6 +157,37 @@ CREATE TABLE IF NOT EXISTS demo_orders (
 );
 CREATE INDEX IF NOT EXISTS idx_demo_orders_ts ON demo_orders (created_ts);
 
+-- Real-money orders (executor.LiveExecutor, the tiny live stage). Same shape as demo_orders, plus what the loss
+-- stops and caps need: the match, the real cost, and settlement.
+CREATE TABLE IF NOT EXISTS live_orders (
+    live_id          TEXT PRIMARY KEY,
+    shadow_order_id  TEXT,
+    run_id           TEXT NOT NULL,
+    created_ts       REAL NOT NULL,
+    ticker           TEXT NOT NULL,
+    event_id         TEXT,
+    client_order_id  TEXT,
+    price            REAL,
+    count            REAL,
+    status           TEXT NOT NULL CHECK (status IN ('accepted', 'error', 'stopped')),
+    http_status      INTEGER,
+    order_id         TEXT,
+    fill_count       REAL,
+    remaining_count  REAL,
+    avg_fill_price   REAL,
+    avg_fee          REAL,
+    fee              REAL,
+    cost             REAL,              -- dollars paid, fees included (0 when nothing filled)
+    latency_ms       REAL,
+    error            TEXT,
+    request          TEXT,
+    response         TEXT,
+    result           TEXT,
+    pnl              REAL,
+    settled_ts       REAL
+);
+CREATE INDEX IF NOT EXISTS idx_live_orders_ts ON live_orders (created_ts);
+
 CREATE TABLE IF NOT EXISTS shadow_orders (
     order_id        TEXT PRIMARY KEY,
     run_id          TEXT NOT NULL,
@@ -525,6 +556,50 @@ class TradeDB:
 
     def demo_orders_df(self) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM demo_orders ORDER BY created_ts", self.conn)
+
+    LIVE_COLS = ("live_id", "shadow_order_id", "run_id", "created_ts", "ticker", "event_id", "client_order_id", "price",
+                 "count", "status", "http_status", "order_id", "fill_count", "remaining_count", "avg_fill_price",
+                 "avg_fee", "fee", "cost", "latency_ms", "error", "request", "response", "result", "pnl", "settled_ts")
+
+    def insert_live_order(self, row: dict) -> None:
+        cols = self.LIVE_COLS
+        with self.conn:
+            self.conn.execute(f"INSERT INTO live_orders ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)})",
+                              {c: row.get(c) for c in cols})
+
+    def live_orders_sent_since(self, ts: float) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM live_orders WHERE created_ts >= ? AND status != 'stopped'",
+                                 (ts,)).fetchone()[0]
+
+    def live_orders_df(self) -> pd.DataFrame:
+        return pd.read_sql_query("SELECT * FROM live_orders ORDER BY created_ts", self.conn)
+
+    def live_unsettled(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT live_id, ticker, fill_count, cost FROM live_orders WHERE status = 'accepted' "
+                                 "AND fill_count > 0 AND settled_ts IS NULL").fetchall()
+
+    def live_open_cost(self, since_ts: float) -> tuple[float, dict[str, float]]:
+        """Real dollars at risk: unsettled filled orders at cost, plus orders whose fate is unknown (`error`, sent in
+        the last `since_ts` window) at their worst case, price x count + 2c a contract. Returns (total, by event)."""
+        rows = self.conn.execute(
+            "SELECT event_id, cost AS usd FROM live_orders WHERE status = 'accepted' AND fill_count > 0 "
+            "AND settled_ts IS NULL UNION ALL SELECT event_id, price * count + 0.02 * count FROM live_orders "
+            "WHERE status = 'error' AND created_ts >= ?", (since_ts,)).fetchall()
+        by_event: dict[str, float] = {}
+        for r in rows:
+            by_event[r["event_id"]] = by_event.get(r["event_id"], 0.0) + (r["usd"] or 0.0)
+        return sum(by_event.values()), by_event
+
+    def live_settled_pnl(self, since_ts: float | None = None) -> float:
+        sql, params = "SELECT COALESCE(SUM(pnl), 0) FROM live_orders WHERE settled_ts IS NOT NULL", ()
+        if since_ts is not None:
+            sql, params = sql + " AND settled_ts >= ?", (since_ts,)
+        return float(self.conn.execute(sql, params).fetchone()[0])
+
+    def settle_live_order(self, live_id: str, result: str, pnl: float, settled_ts: float) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE live_orders SET result = ?, pnl = ?, settled_ts = ? WHERE live_id = ?",
+                              (result, pnl, settled_ts, live_id))
 
     def insert_shadow_order(self, row: dict) -> None:
         cols = self.SHADOW_COLS
