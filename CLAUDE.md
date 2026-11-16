@@ -641,6 +641,21 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
   dashboard's Lag test tab (Real money section) show orders, fills, cost and P&L.
 - Known handicap: the order goes out after PaperTrader's simulated 1-1.5s latency, then the real round trip
   (~0.2-0.5s from Nuremberg), so real fills may trail shadow's.
+- First real order (Nov 16 2026 19:31 UTC): 2 contracts at $0.93, filled in 308 ms, $1.87 with fee, the same as
+  shadow's simulated fill; `reconcile --real-money` clean. Starting balance $159.98.
+- **Tax records** (`tax_ledger.py`, read-only, production key): a daily timer (`tax-ledger.timer`, 06:30 UTC, only
+  when live.env exists) archives every fill and settlement into `/var/lib/tradingbot/tax/fills.json` /
+  `settlements.json` (Kalshi moves old records to `/historical/*` endpoints after a cutoff, so the archive is the
+  record) and writes `ledger-YEAR.csv` (one row per market position: opened, closed, contracts, cost basis incl.
+  buy fees, payout, proceeds, gain/loss), `summary-YEAR.csv` (by month and year), `open-positions.csv` and
+  `checks.txt` (settlement vs fill mismatches). `deploy/pull_tax.sh root@HOST` refreshes it and copies it to `./tax/`
+  (git-ignored). Settlement `revenue` is in cents; cost and fee fields are dollar strings. Kalshi doesn't issue a
+  trade-level 1099 for event contracts and their tax treatment is unsettled: the ledger is for the user's tax
+  preparer, reconciled against Kalshi's own P&L statements (Account -> Tax Info).
+- Server location: Germany is not on Kalshi's restricted-jurisdiction list (Member Agreement, checked via secondary
+  sources Nov 16 2026). The account holder is a US resident in the US; the server is only where the bot runs.
+  Moving to a US server (Hetzner Ashburn / Hillsboro, CPX line ~$21/mo) would remove any ambiguity; Polymarket's
+  read-only data works from US IPs (the laptop ran the bot).
 - **Decision rules, fixed Nov 16 2026 before any real fill:**
   - Stop the stage if total settled loss reaches $50 (automatic), or if after ~150 matches the real ROI is below the
     paper ROI over the same period by more than noise explains (about 2 standard errors by match).

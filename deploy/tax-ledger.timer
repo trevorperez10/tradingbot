@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily tax ledger for the real-money stage
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

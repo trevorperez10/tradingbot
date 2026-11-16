@@ -38,10 +38,12 @@ ssh "$TARGET" "set -e; cd $APP
 echo "== service"
 ssh "$TARGET" "set -e
   sudo cp $APP/deploy/lagtrader.service $APP/deploy/lagtrader-settle.service $APP/deploy/lagtrader-settle.timer \
-    $APP/deploy/lagtrader-dashboard.service $APP/deploy/lagtrader-tennis.service /etc/systemd/system/
+    $APP/deploy/lagtrader-dashboard.service $APP/deploy/lagtrader-tennis.service \
+    $APP/deploy/tax-ledger.service $APP/deploy/tax-ledger.timer /etc/systemd/system/
   sudo systemctl daemon-reload
   sudo systemctl enable lagtrader >/dev/null
   sudo systemctl enable --now lagtrader-settle.timer >/dev/null
+  sudo systemctl enable --now tax-ledger.timer >/dev/null
   sudo systemctl restart lagtrader
   sudo systemctl enable lagtrader-tennis >/dev/null
   sudo systemctl restart lagtrader-tennis

@@ -1,0 +1,17 @@
+[Unit]
+Description=Archive Kalshi real-money fills and settlements and write the tax ledger (tax_ledger.py, read-only)
+After=network-online.target
+Wants=network-online.target
+# Only when the real-money stage has a key installed (deploy/enable_live.sh).
+ConditionPathExists=/etc/tradingbot/live.env
+
+[Service]
+Type=oneshot
+User=bot
+WorkingDirectory=/opt/tradingbot
+EnvironmentFile=/etc/tradingbot/live.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u tax_ledger.py --dir /var/lib/tradingbot/tax
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
