@@ -634,6 +634,10 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
   $20 open per match, $100 open in total (orders whose response was lost count at their worst case for 24h), $20
   settled loss per UTC day, **$50 total settled loss: stops for good** (persisted, survives restarts), 100 orders a
   day, 3 failed sends in a row halt the session, stop file `/var/lib/tradingbot/LIVE_STOP`, no smoke orders.
+- A definite one-market rejection (`executor.MARKET_REJECTIONS`: `trading_is_paused`, `market_inactive`,
+  `market_closed`, any 4xx; nothing is placed) doesn't count toward the breaker: that market gets no orders for
+  `market_pause_s` (300s), logged `stopped` / "market paused". Added Nov 19 2026 (user's OK) after three 409
+  `trading_is_paused` (Kalshi pauses markets mid-match) halted live sending from 09:13 UTC until the daily restart.
 - Fund the Kalshi account with only the stage's money (~$150): the balance is the final cap.
 - Server: `deploy/enable_live.sh root@HOST key` (asks to type REAL MONEY and the Key ID, runs `executor.py check
   --real-money`, removes the demo key: demo and live are exclusive, restarts the bot) / `deploy/disable_live.sh`.

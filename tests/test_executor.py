@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -291,6 +292,37 @@ def test_live_stop_file(db, auth, tmp_path):
     ex, t = live(db, auth, [], tmp_path)
     ex.on_execute(signal(), book(TK0, (0.58, 100)))
     assert t.calls == [] and db.live_orders_df().status.tolist() == ["stopped"]
+
+
+PAUSED = (409, {"error": {"code": "trading_is_paused", "message": "trading is paused"}})
+
+
+def test_a_paused_market_pauses_that_market_not_the_breaker(db, auth, tmp_path):
+    other = "KXCS2GAME-26NOV131800CD-C"
+    clock = [NOW.timestamp()]
+    ex, t = live(db, auth, [PAUSED, PAUSED, PAUSED, filled(2, oid="ex-2"), filled(2, oid="ex-3")], tmp_path)
+    ex.clock = lambda: clock[0]
+    ex.on_execute(signal(ticker=TK0), book(TK0, (0.58, 100)))                         # paused -> TK0 rests 5 min
+    ex.on_execute(signal(ticker=TK0, fair=0.66), book(TK0, (0.58, 100)))              # not sent
+    for tk in (TK1, other):                                                           # two more paused markets
+        ex.on_execute(signal(ticker=tk, event="poly:" + tk), book(tk, (0.58, 100)))
+    assert not ex.halted and ex.errors_in_row == 0 and len(t.calls) == 3
+    ex.on_execute(signal(ticker="KXCS2GAME-26NOV131800EF-E", event="poly:ef"),
+                  book("KXCS2GAME-26NOV131800EF-E", (0.58, 100)))                     # other markets still trade
+    clock[0] += 301
+    ex.on_execute(signal(ticker=TK0, fair=0.70, fair_ts=NOW + timedelta(seconds=301)),
+                  book(TK0, (0.58, 100)))                                             # TK0 back after the pause
+    df = db.live_orders_df()
+    assert df.status.tolist() == ["error", "stopped", "error", "error", "accepted", "accepted"]
+    assert df.error.iloc[1] == "market paused" and [c["ticker"] for c in t.calls][-1] == TK0
+
+
+def test_other_errors_still_trip_the_breaker(db, auth, tmp_path):
+    bad = (400, {"error": {"code": "invalid_parameters"}})
+    ex, t = live(db, auth, [PAUSED, bad, (None, {"error": "Timeout"}), bad], tmp_path)
+    for i, tk in enumerate([TK0, TK1, "KXCS2GAME-26NOV131800CD-C", "KXCS2GAME-26NOV131800EF-E", "KXX-1"]):
+        ex.on_execute(signal(ticker=tk, event=f"poly:{i}"), book(tk, (0.58, 100)))
+    assert ex.halted and "3 failed sends" in ex.halted and len(t.calls) == 4
 
 
 def test_reconcile_real_money_reads_live_orders(db, auth, tmp_path):

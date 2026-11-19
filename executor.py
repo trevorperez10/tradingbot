@@ -27,7 +27,9 @@ fill_count / remaining_count, average price and fee, and latency in `demo_orders
 Safety, on top of the shadow limits:
   * stop file: if `stop_file` exists, nothing is sent (logged as `stopped`); `touch` it to halt at once.
   * daily cap: at most `max_orders_per_day` sends per UTC day.
-  * error breaker: `max_consecutive_errors` failed sends in a row halt sending for the session.
+  * error breaker: `max_consecutive_errors` failed sends in a row halt sending for the session. A definite rejection
+    of one market (`MARKET_REJECTIONS`, e.g. 409 `trading_is_paused`: nothing was placed) doesn't count; that market
+    gets no orders for `market_pause_s` instead (logged as `stopped`).
   * no automatic resend of a POST. A timeout or 5xx is logged as `error` (the order's fate is unknown, and a resend
     could double it); `reconcile` finds any that actually filled.
 
@@ -152,10 +154,21 @@ class LiveTrader(DemoTrader):
         self._setup(auth, session, timeout)
 
 
+# Kalshi error codes that reject one market, not our orders or connection: nothing was placed. Kalshi pauses markets
+# briefly during matches (3 such 409s on Nov 19 2026 tripped the live breaker for half a day).
+MARKET_REJECTIONS = frozenset({"trading_is_paused", "market_inactive", "market_closed"})
+
+
+def _error_code(data: dict) -> str | None:
+    err = data.get("error") if isinstance(data, dict) else None
+    return err.get("code") if isinstance(err, dict) else None
+
+
 @dataclass(frozen=True)
 class DemoLimits:
     max_orders_per_day: int = 300
     max_consecutive_errors: int = 5
+    market_pause_s: float = 300.0
     stop_file: str = "/var/lib/tradingbot/DEMO_STOP"
 
 
@@ -169,6 +182,7 @@ class DemoExecutor:
         self.errors_in_row = 0
         self.halted: str | None = None
         self.counts: dict[str, int] = {}
+        self.paused_until: dict[str, float] = {}
 
     def sent_today(self) -> int:
         day = datetime.fromtimestamp(self.clock(), timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -200,12 +214,18 @@ class DemoExecutor:
             rec["event_id"] = row.get("event_id")
             rec.update(fill_cost(rec))
         else:
-            self.errors_in_row += 1
             err = data.get("error")
             rec.update(status="error", error=json.dumps(err)[:500] if not isinstance(err, str) else err[:500])
-            if self.errors_in_row >= self.limits.max_consecutive_errors:
-                self.halted = f"{self.errors_in_row} failed sends in a row (last: HTTP {http})"
-                log.error("demo sending halted: %s", self.halted)
+            code = _error_code(data)
+            if http is not None and 400 <= http < 500 and code in MARKET_REJECTIONS:
+                self.paused_until[body["ticker"]] = self.clock() + self.limits.market_pause_s
+                log.warning("%s: %s rejected (%s); no orders there for %.0fs", self.prefix, body["ticker"], code,
+                            self.limits.market_pause_s)
+            else:
+                self.errors_in_row += 1
+                if self.errors_in_row >= self.limits.max_consecutive_errors:
+                    self.halted = f"{self.errors_in_row} failed sends in a row (last: HTTP {http})"
+                    log.error("%s sending halted: %s", self.prefix, self.halted)
         return self._save(rec, row)
 
     def _blocked(self, body: dict, row: dict) -> str | None:
@@ -213,6 +233,8 @@ class DemoExecutor:
             return f"halted: {self.halted}"
         if os.path.exists(self.limits.stop_file):
             return f"stop file {self.limits.stop_file}"
+        if self.paused_until.get(body.get("ticker"), 0.0) > self.clock():
+            return "market paused"
         if self.sent_today() >= self.limits.max_orders_per_day:
             return f"daily cap {self.limits.max_orders_per_day}"
         return None
@@ -244,6 +266,7 @@ class LiveLimits:
     max_price: float = 0.97
     max_orders_per_day: int = 100
     max_consecutive_errors: int = 3
+    market_pause_s: float = 300.0
     stop_file: str = "/var/lib/tradingbot/LIVE_STOP"
 
 
