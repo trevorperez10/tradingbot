@@ -658,3 +658,31 @@ def main(argv: list[str] | None = None, client: KalshiRestClient | None = None) 
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def market_result(market: dict[str, Any]) -> str:
+    """A settled market's result as stored in `market_results`: "yes", "no", or "scalar:<value>" for a voided /
+    cancelled match, which Kalshi settles at `settlement_value_dollars` a YES contract (e.g. 0.32, checked Nov 20
+    2026). "" while open, and for a scalar whose value isn't known yet."""
+    res = (market.get("result") or "").lower()
+    if res != "scalar":
+        return res
+    v = market.get("settlement_value_dollars")
+    if v is None and market.get("settlement_value") is not None:
+        v = float(market["settlement_value"]) / 100
+    return "" if v is None else f"scalar:{float(v):.4f}"
+
+
+def result_payout(result: str | None) -> float | None:
+    """Dollars a YES contract pays for a stored result: 1 for "yes", 0 for "no", the value for "scalar:<v>", None
+    while unknown."""
+    if result == "yes":
+        return 1.0
+    if result == "no":
+        return 0.0
+    if result and result.startswith("scalar:"):
+        try:
+            return float(result.split(":", 1)[1])
+        except ValueError:
+            return None
+    return None

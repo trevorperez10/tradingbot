@@ -325,6 +325,15 @@ def test_other_errors_still_trip_the_breaker(db, auth, tmp_path):
     assert ex.halted and "3 failed sends" in ex.halted and len(t.calls) == 4
 
 
+def test_live_orders_settle_voided_markets_at_their_value(db, auth, tmp_path):
+    ex, t = live(db, auth, [filled(2, px=0.47)], tmp_path)
+    ex.on_execute(signal(fair=0.52, asks=((0.47, 100),)), book(TK0, (0.47, 100)))
+    cost = db.live_orders_df().cost.iloc[0]
+    n, pnl = settle_live_orders(db, {TK0: "scalar:0.6700"}, now=lambda: NOW.timestamp())
+    r = db.live_orders_df().iloc[0]
+    assert n == 1 and r.result == "scalar:0.6700" and r.pnl == pytest.approx(2 * 0.67 - cost, abs=1e-4)
+
+
 def test_reconcile_real_money_reads_live_orders(db, auth, tmp_path):
     ex, _ = live(db, auth, [filled(3)], tmp_path)
     ex.on_execute(signal(), book(TK0, (0.58, 100)))

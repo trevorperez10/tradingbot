@@ -354,3 +354,16 @@ def test_settle_live_trades_from_market_results(tmp_path):
     assert n == n_open and (trades["won"] == 1).all()
     assert pnl == pytest.approx((trades["contracts"] - trades["total_cost"]).sum(), abs=0.01)
     db.close()
+
+
+def test_settle_live_trades_pays_voided_markets_at_the_settlement_value(tmp_path):
+    start = T0 + timedelta(hours=1)
+    payloads = [account(240), fixtures_payload(start), odds_payload()] + [account(240), odds_payload()] * 7
+    live, session, kalshi, db, clock = live_session(tmp_path, payloads)
+    live.run(900, settle=False)
+    kalshi.get_market = lambda tk: {"result": "scalar", "settlement_value_dollars": "0.3200"}
+    n, pnl = settle_live_trades(db, kalshi)
+    trades = db.trades_df()
+    assert n == len(trades) > 0 and trades["won"].isna().all() and (trades["status"] == "settled").all()
+    assert pnl == pytest.approx((0.32 * trades["contracts"] - trades["total_cost"]).sum(), abs=0.01)
+    db.close()

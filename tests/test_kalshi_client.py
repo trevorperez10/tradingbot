@@ -110,3 +110,13 @@ def test_mocks_end_to_end_produce_some_but_not_constant_edges(clock):
             trades += r.should_trade
             assert r.total_cost <= 50.0
     assert 0 < trades < checks
+
+
+def test_market_result_and_payout_for_voided_markets():
+    from kalshi_client import market_result, result_payout
+    assert market_result({"result": "yes"}) == "yes" and market_result({"result": ""}) == ""
+    assert market_result({"result": "scalar", "settlement_value_dollars": "0.3200"}) == "scalar:0.3200"
+    assert market_result({"result": "scalar", "settlement_value": 67}) == "scalar:0.6700"
+    assert market_result({"result": "scalar"}) == ""                          # value not known yet: stays open
+    assert [result_payout(r) for r in ("yes", "no", "scalar:0.3200", "", None, "scalar:x")] == [
+        1.0, 0.0, 0.32, None, None, None]

@@ -28,7 +28,7 @@ from typing import Callable
 import engine
 from database import TradeDB
 from engine import BookLevel, SizingConfig
-from kalshi_client import OrderBook
+from kalshi_client import OrderBook, result_payout
 
 # Documentation only: the request a live bot would make with `payload`. Nothing in this project calls it.
 LIVE_ENDPOINT = "POST /trade-api/v2/portfolio/events/orders"
@@ -158,13 +158,15 @@ class ShadowExecutor:
 
 
 def settle_shadow(db: TradeDB, results: dict[str, str | None], now: Callable[[], float] = time.time) -> tuple[int, float]:
-    """Settle filled, unsettled shadow orders whose market has a yes/no result. Returns (settled, P&L)."""
+    """Settle filled, unsettled shadow orders whose market has a result (yes / no / "scalar:<value>" for a voided
+    market, paid at that value a contract). Returns (settled, P&L)."""
     n, pnl = 0, 0.0
     for r in db.shadow_unsettled():
         res = results.get(r["ticker"])
-        if res not in ("yes", "no"):
+        pay = result_payout(res)
+        if pay is None:
             continue
-        p = (r["filled_count"] if res == "yes" else 0.0) - r["cost"]
+        p = r["filled_count"] * pay - r["cost"]
         db.settle_shadow_order(r["order_id"], res, round(p, 2), now())
         n, pnl = n + 1, pnl + p
     return n, round(pnl, 2)

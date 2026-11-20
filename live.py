@@ -37,7 +37,7 @@ from database import TradeDB
 import engine
 from engine import SizingConfig
 from games import KALSHI_SERIES_GAMES
-from kalshi_client import KalshiEvent, KalshiMarket, KalshiRestClient, OrderBook
+from kalshi_client import KalshiEvent, KalshiMarket, KalshiRestClient, OrderBook, market_result, result_payout
 from matcher import EventResolver, Resolution, SharpEvent
 from odds_client import BudgetedOddsClient, SharpMarket
 from oddspapi_client import Fixture, OddsPapiClient
@@ -129,9 +129,10 @@ class QuoteLog:
 
 def settle_live_trades(db: TradeDB, rest: KalshiRestClient, run_id: str | None = None,
                        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> tuple[int, float]:
-    """Settle open trades from each trade's own Kalshi market result ("yes" wins, "no" loses).
+    """Settle open trades from each trade's own Kalshi market result ("yes" wins, "no" loses, a voided "scalar"
+    market pays Kalshi's settlement value a contract).
 
-    Markets without a yes/no result yet (still trading, or voided) stay open. Safe to
+    Markets without a result yet stay open. Safe to
     rerun later: `paper_trader.py --settle-live`. Returns (trades settled, P&L).
     """
     settled, pnl, results = 0, 0.0, {}
@@ -141,12 +142,14 @@ def settle_live_trades(db: TradeDB, rest: KalshiRestClient, run_id: str | None =
             continue
         if ticker not in results:
             try:
-                results[ticker] = rest.get_market(ticker).get("result")
+                results[ticker] = market_result(rest.get_market(ticker))
             except Exception as exc:
                 log.warning("could not read result for %s: %s", ticker, exc)
                 results[ticker] = None
-        if results[ticker] in ("yes", "no"):
-            pnl += db.settle(row["trade_id"], results[ticker] == "yes", now())
+        pay = result_payout(results[ticker])
+        if pay is not None:
+            won = {1.0: True, 0.0: False}.get(pay)
+            pnl += db.settle(row["trade_id"], won, now(), payout_per_contract=pay)
             settled += 1
     return settled, round(pnl, 2)
 

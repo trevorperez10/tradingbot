@@ -37,7 +37,7 @@ import requests
 import engine
 from database import TradeDB
 from engine import SizingConfig
-from kalshi_client import KalshiMarket, KalshiRestClient, OrderBook
+from kalshi_client import KalshiMarket, KalshiRestClient, OrderBook, market_result, result_payout
 from live import settle_live_trades
 from matcher import EventMatch, EventResolver, SharpEvent
 from odds_client import SharpMarket
@@ -451,14 +451,15 @@ def grade_quotes(quotes: pd.DataFrame, results: dict[str, str | None], bands: Se
 
 def fetch_results(db: TradeDB, rest: KalshiRestClient, tickers: Sequence[str],
                   now: Callable[[], float] = time.time) -> dict[str, str | None]:
-    """Kalshi results for `tickers`, from the DB cache when final ("yes"/"no"), else one free call each."""
+    """Kalshi results for `tickers`, from the DB cache when final ("yes", "no", "scalar:<value>"), else one free
+    call each."""
     cached = db.results()
     fresh = {}
     for ticker in tickers:
-        if cached.get(ticker) in ("yes", "no"):
+        if result_payout(cached.get(ticker)) is not None:
             continue
         try:
-            fresh[ticker] = rest.get_market(ticker).get("result") or ""
+            fresh[ticker] = market_result(rest.get_market(ticker))
         except Exception as exc:
             log.warning("result for %s failed: %s", ticker, exc)
     if fresh:

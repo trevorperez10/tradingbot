@@ -459,20 +459,24 @@ class TradeDB:
             return "status = 'open'", ()
         return "status = 'open' AND run_id = ?", (run_id,)
 
-    def settle(self, trade_id: str, won: bool, settled_ts: datetime) -> float:
-        """Mark an open trade settled; each contract pays $1.00 if it won. Returns P&L."""
+    def settle(self, trade_id: str, won: bool | None, settled_ts: datetime, payout_per_contract: float | None = None
+               ) -> float:
+        """Mark an open trade settled; each contract pays $1.00 if it won. A voided (scalar) market passes
+        `payout_per_contract` (Kalshi's settlement value) and `won=None`. Returns P&L."""
         row = self.get(trade_id)
         if row is None:
             raise KeyError(trade_id)
         if row["status"] != "open":
             raise ValueError(f"trade {trade_id} is already settled")
-        payout = float(row["contracts"]) if won else 0.0
+        if payout_per_contract is None:
+            payout_per_contract = 1.0 if won else 0.0
+        payout = float(row["contracts"]) * payout_per_contract
         pnl = round(payout - row["total_cost"], 2)
         with self.conn:
             self.conn.execute(
                 "UPDATE paper_trades SET status = 'settled', won = ?, payout = ?, pnl = ?, settled_ts = ? "
                 "WHERE trade_id = ? AND status = 'open'",
-                (int(won), payout, pnl, settled_ts.isoformat(), trade_id),
+                (None if won is None else int(won), payout, pnl, settled_ts.isoformat(), trade_id),
             )
         return pnl
 

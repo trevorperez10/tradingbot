@@ -122,6 +122,13 @@ def test_settle_books_wins_and_losses(db):
     assert executor(db).open_usd == 0
 
 
+def test_settle_pays_a_voided_market_at_its_value(db):
+    row = executor(db).on_execute(signal(), book(TK0, (0.58, 100)))
+    assert settle_shadow(db, {TK0: "scalar"}) == (0, 0.0)                     # value unknown: stays open
+    n, pnl = settle_shadow(db, {TK0: "scalar:0.3300"}, now=lambda: NOW.timestamp())
+    assert n == 1 and pnl == pytest.approx(row["filled_count"] * 0.33 - row["cost"], abs=0.01)
+
+
 def test_paper_trader_calls_shadow_with_the_book_at_arrival(db):
     from paper_trader import PaperTrader, SimClock, TraderConfig
 

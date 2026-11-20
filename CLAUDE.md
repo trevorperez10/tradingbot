@@ -487,6 +487,10 @@ Forward test of the backtest above, against every ask rather than only the ones 
   whichever direction. The feed orients it per side (last or 1 - last, whichever is nearer that side's mid). Rows
   logged before that fix were corrected in place with the same rule.
 - Kalshi results are cached in `market_results` (`fetch_results`): final ones aren't refetched.
+- Voided / cancelled matches settle `scalar` on Kalshi, paying `settlement_value_dollars` a YES contract (0.32-0.67
+  seen, Nov 2026). `kalshi_client.market_result()` stores them as `"scalar:<value>"` and `result_payout()` turns any
+  stored result into dollars a contract; paper (`settle_live_trades`, `won` NULL, shown "void"), shadow and live
+  orders all settle at that value. Before Nov 20 2026 they were left open forever. Every-ask grading keeps only yes/no.
 
 ## Always-on server (deploy/)
 

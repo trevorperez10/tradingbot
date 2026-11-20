@@ -362,7 +362,7 @@ def trades_view(trades: pd.DataFrame, runs: pd.DataFrame) -> None:
         q = query.lower()
         view = view[view["ticker"].str.lower().str.contains(q) | view["outcome_name"].str.lower().str.contains(q)]
     view = view.sort_values("fill_ts", ascending=False).assign(
-        result=lambda d: d["won"].map({1: "won", 0: "lost"}).fillna("open"),
+        result=lambda d: d["won"].map({1: "won", 0: "lost"}).fillna(d["status"].map({"settled": "void"})).fillna("open"),
         kalshi_odds=lambda d: 1.0 / d["fill_price"])
     st.dataframe(
         view[["fill_ts", "run_id", "sport", "ticker", "outcome_name", "sharp_source", "sharp_book", "sharp_odds", "fair_prob", "signal_ask",
@@ -1314,7 +1314,7 @@ def tennis_view(path: str | None) -> None:
         f = trades.sort_values("fill_ts", ascending=False).head(100)
         f = f.assign(strategy=f["sharp_source"].map(STRATEGY_NAMES).fillna(f["sharp_source"]),
                      tour=f["ticker"].map(tour_of), when=pd.to_datetime(f["fill_ts"], utc=True, format="ISO8601"),
-                     result=f["won"].map({1: "Won", 0: "Lost"}).where(f["status"] == "settled", "Open"))
+                     result=f["won"].map({1: "Won", 0: "Lost"}).fillna("Void").where(f["status"] == "settled", "Open"))
         st.dataframe(f[["when", "strategy", "tour", "outcome_name", "fill_price", "fair_prob", "contracts", "total_cost",
                         "result", "pnl"]], hide_index=True, width="stretch", column_config={
             "when": st.column_config.DatetimeColumn("Filled (UTC)", format="MMM D HH:mm"),

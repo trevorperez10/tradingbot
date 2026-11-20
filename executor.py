@@ -56,7 +56,7 @@ import requests
 
 import engine
 from database import TradeDB
-from kalshi_client import KalshiAuth, KalshiAuthError, KalshiRestClient
+from kalshi_client import KalshiAuth, KalshiAuthError, KalshiRestClient, result_payout
 from shadow import ShadowExecutor
 
 log = logging.getLogger(__name__)
@@ -328,13 +328,15 @@ class LiveExecutor(DemoExecutor):
 
 def settle_live_orders(db: TradeDB, results: dict[str, str | None],
                        now: Callable[[], float] = time.time) -> tuple[int, float]:
-    """Settle filled real-money orders whose market has a yes/no result. Returns (settled, P&L)."""
+    """Settle filled real-money orders whose market has a result (yes / no / "scalar:<value>" for a voided market,
+    paid at that value a contract). Returns (settled, P&L)."""
     n, pnl = 0, 0.0
     for r in db.live_unsettled():
         res = results.get(r["ticker"])
-        if res not in ("yes", "no"):
+        pay = result_payout(res)
+        if pay is None:
             continue
-        p = (r["fill_count"] if res == "yes" else 0.0) - (r["cost"] or 0.0)
+        p = r["fill_count"] * pay - (r["cost"] or 0.0)
         db.settle_live_order(r["live_id"], res, round(p, 4), now())
         n, pnl = n + 1, pnl + p
     return n, round(pnl, 2)
