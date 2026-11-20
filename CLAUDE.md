@@ -582,8 +582,10 @@ A dry run of a real-money executor on the lag bot's signals. On the server since
 - Limits (`ShadowLimits`, flags `--shadow-*`): $150 bankroll, quarter Kelly, 1% min edge, $5 per order (fees
   included), $20 per match (both teams together), $100 open, $20 daily loss stop (settled shadow P&L since 00:00
   UTC). Also a stale-price guard (the Polymarket fair must be < 5s old) and a 10s per-market cooldown, so no double
-  orders. Blocked orders are logged with `block_reason`. Open positions are reloaded from `shadow_orders` on start, so
-  restarts don't reset the limits.
+  orders. Blocked orders are logged with `block_reason`. Open positions are re-read from `shadow_orders` on start and every
+  60s (`open_refresh_s`), so restarts don't reset the limits and settled orders free up room. Before Nov 20 2026 they
+  were read only on start: a busy session filled the $100 open cap with already-settled orders and blocked every
+  signal (`size:max_stake`) for 14 hours.
 - The request body is Kalshi **Create Order (V2)**, `POST /trade-api/v2/portfolio/events/orders` (checked against
   docs.kalshi.com Nov 13 2026; the old `/portfolio/orders` writes return 410 `deprecated_v1_order_endpoint`). Buying
   YES = `side: "bid"` on the market's single book, with `price` and `count` as dollar/fixed-point strings ("0.5800",

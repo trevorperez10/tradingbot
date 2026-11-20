@@ -45,6 +45,7 @@ class ShadowLimits:
     max_daily_loss: float = 20.0      # settled shadow P&L since 00:00 UTC; at or below -this, stop for the day
     max_fair_age_s: float = 5.0       # the Polymarket price behind the signal must be this fresh when the order goes
     ticker_cooldown_s: float = 10.0   # no second order on the same market within this
+    open_refresh_s: float = 60.0      # re-read open positions from shadow_orders, so settled ones free up room
 
 
 def order_payload(ticker: str, count: int, limit_price: float, client_order_id: str) -> dict:
@@ -81,8 +82,10 @@ def simulate_ioc(asks: tuple[BookLevel, ...] | list[BookLevel], limit_price: flo
 
 
 class ShadowExecutor:
-    """PaperTrader `on_execute` observer. State (open cost per market and match, today's P&L) is reloaded from
-    `shadow_orders` on start, so a restart doesn't reset the limits."""
+    """PaperTrader `on_execute` observer. Open cost per market and match comes from `shadow_orders`: loaded on
+    start (a restart doesn't reset the limits) and re-read every `open_refresh_s`, because settlement runs in another
+    process (the hourly timer). Before Nov 20 2026 it was only loaded on start, so settled orders never freed room
+    and a busy session filled the $100 open cap with settled orders and blocked every signal for 14 hours."""
 
     def __init__(self, db: TradeDB, run_id: str, limits: ShadowLimits = ShadowLimits(),
                  clock: Callable[[], float] = time.time):
@@ -91,9 +94,16 @@ class ShadowExecutor:
         self.open_by_match: dict[str, float] = {}
         self.last_order: dict[str, float] = {}
         self.counts: dict[str, int] = {}
-        for r in db.shadow_open_positions():
-            self.open_by_ticker[r["ticker"]] = self.open_by_ticker.get(r["ticker"], 0.0) + r["cost"]
-            self.open_by_match[r["event_id"]] = self.open_by_match.get(r["event_id"], 0.0) + r["cost"]
+        self._load_open()
+
+    def _load_open(self) -> None:
+        by_ticker: dict[str, float] = {}
+        by_match: dict[str, float] = {}
+        for r in self.db.shadow_open_positions():
+            by_ticker[r["ticker"]] = by_ticker.get(r["ticker"], 0.0) + r["cost"]
+            by_match[r["event_id"]] = by_match.get(r["event_id"], 0.0) + r["cost"]
+        self.open_by_ticker, self.open_by_match = by_ticker, by_match
+        self._open_loaded_at = self.clock()
 
     @property
     def open_usd(self) -> float:
@@ -106,6 +116,8 @@ class ShadowExecutor:
         now = self.clock()
         m = sig.market
         lim = self.limits
+        if now - self._open_loaded_at >= lim.open_refresh_s:
+            self._load_open()
         row = {"order_id": uuid.uuid4().hex, "run_id": self.run_id, "created_ts": now, "ticker": m.ticker,
                "event_id": m.event_id, "outcome_index": m.outcome_index, "side_name": sig.sharp.outcomes[m.outcome_index],
                "fair": sig.fair_prob, "signal_ask": sig.book.best_ask}

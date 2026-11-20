@@ -113,6 +113,19 @@ def test_open_positions_survive_a_restart(db):
     assert again.open_usd > 0 and again.open_by_match["poly:ab"] == pytest.approx(again.open_usd)
 
 
+def test_settled_orders_free_up_room_without_a_restart(db):
+    clock = [NOW.timestamp()]
+    ex = ShadowExecutor(db, "run1", ShadowLimits(max_open_usd=2.0, ticker_cooldown_s=0), clock=lambda: clock[0])
+    first = ex.on_execute(signal(), book(TK0, (0.58, 100)))
+    assert first["status"] == "would_send" and ex.open_usd > 1.5
+    other = "KXCS2GAME-26NOV131800CD-C"
+    assert ex.on_execute(signal(ticker=other, event="poly:cd"), book(other, (0.58, 100)))["status"] == "blocked"
+    settle_shadow(db, {TK0: "yes"}, now=lambda: clock[0])                    # settled by the hourly timer
+    clock[0] += 61
+    later = signal(ticker=other, event="poly:cd", fair_ts=NOW + timedelta(seconds=61))
+    assert ex.on_execute(later, book(other, (0.58, 100)))["status"] == "would_send"
+
+
 def test_settle_books_wins_and_losses(db):
     ex = executor(db, ticker_cooldown_s=0)
     win = ex.on_execute(signal(), book(TK0, (0.58, 100)))
