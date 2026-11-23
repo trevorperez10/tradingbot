@@ -226,3 +226,50 @@ def test_depth_2c_takes_the_rest_of_the_band_at_ask_plus_2c():
     assert simulate(rows, {TK: "yes"}, v)["contracts"].sum() == 5
     (t,) = simulate(rows, {TK: "yes"}, replace(v, depth="2c")).to_dict("records")
     assert t["contracts"] == 20 and t["cost"] == pytest.approx(cost_of(0.47, 5) + cost_of(0.49, 15))
+
+
+# -- frozen Nov 23 forward test ---------------------------------------------------------
+
+FT = 1795395600.0          # 2026-11-23 01:00 UTC
+
+
+def fwd_data():
+    rows, asks = [], []
+    for ev, tk, fair, ask, start in [("poly:a", TK, 0.45, 0.42, FT + 60),        # 35-50% side: A removes it
+                                     ("poly:b", TK2, 0.80, 0.76, FT + 60),       # ~3.5% gap: B removes it
+                                     ("poly:old", "KXCS2GAME-C-OLD", 0.45, 0.42, FT - 7200)]:   # before the freeze
+        rows += [q(start + 1.5 * k, ask, fair=fair, ticker=tk, event=ev, start=start) for k in range(3)]
+        cost = ask + engine.KALSHI_TAKER_FEE_RATE * ask * (1 - ask)
+        asks.append(dict(event_id=ev, ticker=tk, ts=start, kalshi_ask=ask, fair_prob=fair, poly_spread=0.01,
+                         edge=fair / cost - 1, result="no"))
+    return frame(*rows), pd.DataFrame(asks), {TK: "no", TK2: "no", "KXCS2GAME-C-OLD": "no"}
+
+
+def test_forward_candidates_are_frozen():
+    from lag_replay import FORWARD_CANDIDATES, FORWARD_FROM, FORWARD_MIN_MATCHES, FWD_A, FWD_B
+    assert FORWARD_FROM == "2026-11-23" and FORWARD_MIN_MATCHES == 150
+    assert FORWARD_CANDIDATES == (FWD_A, FWD_B)
+    assert FWD_A == replace(BOT, name=FWD_A.name, min_side_fair=0.50)
+    assert FWD_B == replace(BOT, name=FWD_B.name, max_edge=0.03)
+
+
+def test_forward_test_counts_only_new_matches_and_applies_the_pass_rule():
+    from lag_replay import forward_report, forward_test
+    quotes, asks, results = fwd_data()
+    res = forward_test(quotes, asks, results, from_ts=FT, min_matches=2)
+    assert res["test_matches"] == 2 and res["bot"]["matches"] == 2          # poly:old is left out
+    a, b, ab = res["rows"]
+    assert a["removed_asks"]["matches"] == 1 and a["removed_replay"]["pnl"] < 0 and a["vs_bot_pnl"] > 0
+    assert b["removed_asks"]["matches"] == 1 and b["removed_replay"]["pnl"] < 0
+    assert a["verdict"] == b["verdict"] == "PASS" and ab["verdict"] == "info only"
+    assert "PASS" in forward_report(res)
+    waiting = forward_test(quotes, asks, results, from_ts=FT)               # the real bar: 150 matches
+    assert waiting["rows"][0]["verdict"].startswith("keep collecting (2 of 150")
+
+
+def test_forward_test_fails_when_the_removed_trades_won():
+    from lag_replay import forward_test
+    quotes, asks, _ = fwd_data()
+    won = {TK: "yes", TK2: "yes", "KXCS2GAME-C-OLD": "yes"}
+    res = forward_test(quotes, asks.assign(result="yes"), won, from_ts=FT, min_matches=2)
+    assert [r["verdict"] for r in res["rows"][:2]] == ["FAIL", "FAIL"]

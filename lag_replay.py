@@ -116,6 +116,24 @@ def followup_grid() -> list[Variant]:
     return out
 
 
+# Forward test FROZEN Nov 23 2026, before any of its data existed. Both candidates came from looking at the fills of
+# Nov 12-22 (paper, real money and every ask all lost on these trades), so only matches starting from FORWARD_FROM
+# count. Do not change the candidates, the date, the match count or the pass rule after looking at results:
+#   A: skip sides Polymarket rates under 50% (live: 35%): paper -10.5% (t -1.7), real -16.8% (t -1.4),
+#      every ask -14.3% (t -1.4) on the 35-50% sides;
+#   B: skip gaps over 3% (live: 4%): paper -5.5%, real -14.4%, every ask -3.4% on the 3-4% gaps.
+# Verdict once the live rules' replay has FORWARD_MIN_MATCHES settled test matches. A candidate PASSES only if all
+# three hold on those matches: (1) the every-ask buys it would remove lose money, (2) the replay trades of the
+# live rules it would remove lose money, (3) its own full replay makes more than the live rules' replay.
+# Otherwise it FAILS. A+B is reported for information only and can't pass.
+FORWARD_FROM = "2026-11-23"
+FORWARD_MIN_MATCHES = 150
+FWD_A = replace(BOT, name="A: skip sides under 50%", min_side_fair=0.50)
+FWD_B = replace(BOT, name="B: skip gaps over 3%", max_edge=0.03)
+FWD_AB = replace(BOT, name="A+B (info only)", min_side_fair=0.50, max_edge=0.03)
+FORWARD_CANDIDATES = (FWD_A, FWD_B)
+
+
 # --------------------------------------------------------------------------
 # Simulation
 # --------------------------------------------------------------------------
@@ -385,6 +403,90 @@ def report(res: dict, grid: Sequence[Variant], top: int = 10) -> str:
     return "\n".join(lines)
 
 
+def _per_match(df: pd.DataFrame, cost: str = "cost", pnl: str = "pnl") -> dict:
+    m = df.groupby("event_id")[pnl].sum()
+    n, c = len(m), df[cost].sum()
+    sd = m.std(ddof=1) if n > 1 else math.nan
+    return {"matches": n, "cost": c, "pnl": df[pnl].sum(), "roi": df[pnl].sum() / c if c > 0 else math.nan,
+            "t": m.mean() / (sd / math.sqrt(n)) if n > 1 and sd > 0 else math.nan}
+
+
+def _removed(v: Variant, fair: pd.Series, edge: pd.Series) -> pd.Series:
+    """Rows the live rules (BOT) take that candidate `v` would skip."""
+    out = fair < v.min_side_fair - 1e-12
+    if v.max_edge is not None:
+        out |= edge > v.max_edge + 1e-12
+    return out
+
+
+def forward_test(quotes: pd.DataFrame, asks: pd.DataFrame, results: dict[str, str | None],
+                 from_ts: float | None = None, min_matches: int = FORWARD_MIN_MATCHES) -> dict:
+    """The frozen Nov 23 forward test (see FORWARD_FROM). `asks` is TradeDB.lag_minute_asks_df(): one in-play ask
+    per market per minute. Only matches starting at or after `from_ts` count."""
+    from_ts = datetime.fromisoformat(FORWARD_FROM).replace(tzinfo=timezone.utc).timestamp() if from_ts is None else from_ts
+    starts = match_starts(quotes)
+    test_ids = set(starts[starts >= from_ts].index)
+    q = quotes[quotes["event_id"].isin(test_ids)]
+    bot = simulate(q, results, BOT)
+    bot_done = bot[bot["exit"] != "open"]
+    bot_s = score(bot)
+
+    a = asks[asks["event_id"].isin(test_ids) & asks["result"].isin(["yes", "no"])].copy()
+    a["cost"] = a["kalshi_ask"] + engine.KALSHI_TAKER_FEE_RATE * a["kalshi_ask"] * (1 - a["kalshi_ask"])
+    a["pnl"] = (a["result"] == "yes").astype(float) - a["cost"]
+    a = a[(a["edge"] >= BOT.min_edge - 1e-12) & (a["edge"] <= BOT.max_edge + 1e-12)
+          & (a["fair_prob"] >= BOT.min_side_fair - 1e-12) & (a["poly_spread"] <= BOT.max_spread + 1e-9)]
+
+    rows = []
+    for v in (*FORWARD_CANDIDATES, FWD_AB):
+        cand = simulate(q, results, v)
+        cs = score(cand)
+        bm = bot_done.groupby("event_id")["pnl"].sum()
+        cm = cand[cand["exit"] != "open"].groupby("event_id")["pnl"].sum()
+        diff = cm.reindex(bm.index.union(cm.index), fill_value=0) - bm.reindex(bm.index.union(cm.index), fill_value=0)
+        sd = diff.std(ddof=1) if len(diff) > 1 else math.nan
+        rem_ask = _per_match(a[_removed(v, a["fair_prob"], a["edge"])])
+        rem_rep = _per_match(bot_done[_removed(v, bot_done["fair"], bot_done["edge"])])
+        checks = [rem_ask["pnl"] < 0, rem_rep["pnl"] < 0, cs["pnl"] > bot_s["pnl"]]
+        if v is FWD_AB:
+            verdict = "info only"
+        elif bot_s["matches"] < min_matches:
+            verdict = f"keep collecting ({bot_s['matches']} of {min_matches} matches)"
+        else:
+            verdict = "PASS" if all(checks) else "FAIL"
+        rows.append({"candidate": v.name, "verdict": verdict, "checks": checks,
+                     "removed_asks": rem_ask, "removed_replay": rem_rep, "replay": cs,
+                     "vs_bot_pnl": cs["pnl"] - bot_s["pnl"],
+                     "vs_bot_t": diff.mean() / (sd / math.sqrt(len(diff))) if len(diff) > 1 and sd > 0 else math.nan})
+    return {"from_ts": from_ts, "test_matches": len(test_ids), "bot": bot_s, "asks": _per_match(a),
+            "rows": rows, "min_matches": min_matches}
+
+
+def forward_report(res: dict) -> str:
+    start = datetime.fromtimestamp(res["from_ts"], timezone.utc)
+    b, a = res["bot"], res["asks"]
+    lines = [f"## Forward test (frozen Nov 23 2026): matches starting from {start:%Y-%m-%d %H:%M} UTC",
+             f"{res['test_matches']} matches logged; the live rules' replay has {b['matches']} settled "
+             f"(verdict at {res['min_matches']}).",
+             f"Live rules, replay: {fmt(b['pnl'], 'pnl')} on {fmt(b['cost'], 'usd')}, ROI {fmt(b['roi'], 'pct')}, "
+             f"t {fmt(b['t'], 'num')}. Every ask under the live rules: ROI {fmt(a['roi'], 'pct')} on "
+             f"{a['matches']} matches, t {fmt(a['t'], 'num')}.", ""]
+    head = ["candidate", "removed asks: matches / ROI / t", "removed replay trades: matches / P&L / t",
+            "replay P&L vs live rules (t)", "checks 1/2/3", "verdict"]
+    body = []
+    for r in res["rows"]:
+        ra, rr = r["removed_asks"], r["removed_replay"]
+        body.append([r["candidate"], f"{ra['matches']} / {fmt(ra['roi'], 'pct')} / {fmt(ra['t'], 'num')}",
+                     f"{rr['matches']} / {fmt(rr['pnl'], 'pnl')} / {fmt(rr['t'], 'num')}",
+                     f"{fmt(r['vs_bot_pnl'], 'pnl')} ({fmt(r['vs_bot_t'], 'num')})",
+                     "/".join("yes" if c else "no" for c in r["checks"]), f"**{r['verdict']}**"])
+    lines.append(md_table(head, body))
+    lines += ["", "Checks: (1) the every-ask buys it removes lose money, (2) the live rules' replay trades it removes "
+              "lose money, (3) its replay beats the live rules'. PASS needs all three once the match count is reached. "
+              "The rule is fixed in lag_replay.py (FORWARD_FROM): don't change it after looking."]
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
@@ -401,12 +503,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-fetch", action="store_true", help="use cached Kalshi results only")
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--save", help="write every simulated trade to this CSV")
+    p.add_argument("--forward", action="store_true",
+                   help=f"the frozen forward test: candidates A and B on matches starting from {FORWARD_FROM} only")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.WARNING)
 
     from kalshi_client import KalshiRestClient
     from lagtrader import fetch_results
     db = TradeDB(args.db)
+    if args.forward:
+        from_ts = datetime.fromisoformat(FORWARD_FROM).replace(tzinfo=timezone.utc).timestamp()
+        quotes = db.lag_quotes_df(since_ts=from_ts - 3 * 3600)   # pre-match rows of the first matches
+        asks = db.lag_minute_asks_df(since_ts=from_ts - 3 * 3600)
+        if quotes.empty:
+            print(f"No quotes since {FORWARD_FROM} in {args.db}. Pull a fresh copy: deploy/pull_db.sh root@HOST")
+            return 1
+        tickers = sorted(set(quotes["ticker"]) | set(asks["ticker"]))
+        results = db.results() if args.no_fetch else fetch_results(db, KalshiRestClient(), tickers)
+        asks["result"] = asks["ticker"].map(results)
+        print(forward_report(forward_test(quotes, asks, results, from_ts)))
+        return 0
     quotes = db.lag_quotes_df()
     if args.run:
         quotes = quotes[quotes["run_id"].isin(args.run)]

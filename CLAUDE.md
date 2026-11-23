@@ -676,7 +676,8 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
 ## Lag replay (lag_replay.py)
 
 Offline parameter search over `lag_quotes`, instead of extra live bots (they'd see the same prices).
-- `python lag_replay.py [--split 2026-11-16] [--grid default|extended|followup] [--min-train-matches 10] [--save trades.csv]`.
+- `python lag_replay.py [--split 2026-11-16] [--grid default|extended|followup] [--min-train-matches 10] [--save trades.csv]`,
+  or `--forward` for the frozen Nov 23 forward test (below).
 - Execution mirrors the bot: a signal fills at the first logged quote of that market ≥ `latency_s` (1s) later, if
   its ask is no worse than the signal's. The fill is capped by that quote's ask size and by the dollars committed at
   signal time. It uses `engine.size_order` with per-order fee rounding. Each run id is its own $1,000 account. Cash
@@ -728,6 +729,22 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
   every grid also runs `BOT_BEFORE_NOV12` (the old rules) for comparison. In the replay (split Nov 11), skipping <35% took the bot's rules from
   +0.1% / −1.9% (train / test) to +0.3% / +0.4%. That's a small dollar effect, because Kelly sizes cheap sides
   small. Even without underdogs the strategy is about breakeven so far: the backtest's +2-7% isn't showing up yet.
+- **Forward test, frozen Nov 23 2026** (`lag_replay.py --forward`; `FORWARD_*` / `FWD_*` constants). The weekend of
+  Nov 21-22 looked weak (paper -$37, but 3 matches were -$80; every ask +6.4%; real -$1.21). Looking at Nov 12-22
+  for causes turned up two candidates that lost in paper, real money and every ask alike:
+  - **A**: skip sides Polymarket rates under 50% (live 35%). 35-50% sides: paper -10.5% (t -1.7), real -16.8%
+    (t -1.4), every ask -14.3% (t -1.4). The 90-day backtest disagreed (35-65% at 1-4%: +3.9%, t 1.5).
+  - **B**: skip gaps over 3% (live 4%). 3-4% gaps: paper -5.5%, real -14.4%, every ask -3.4%. The backtest said
+    2-4% paid best.
+  Chosen by looking, so they're tested only on matches starting from 2026-11-23 00:00 UTC, while the live bot
+  keeps its rules. **Pass rule, fixed before any test data:** once the live rules' replay has 150 settled test
+  matches, a candidate passes only if (1) the every-ask buys it removes lose money, (2) the live rules' replay
+  trades it removes lose money and (3) its own replay makes more than the live rules'. Anything else fails. A+B is
+  reported but can't pass. Don't change the candidates, the date, the count or the rule after looking; a pass
+  still needs the user's OK to go live. Run it on the laptop: `deploy/pull_db.sh root@HOST`, then
+  `.venv/bin/python lag_replay.py --db lag_trades_server.db --forward` (expected verdict ~Nov 28).
+  Not tested, leads only: CS2 weakest (every ask -0.1%); fills made while already holding the other team -0.3% vs
+  +3.0% (both halves, t < 1 each).
 - Dashboard: `DASHBOARD_DB=lag_trades.db .venv/bin/streamlit run dashboard.py` (or pick the DB in the sidebar).
   A **Lag test** tab appears first whenever the DB has `lag_quotes`. It shows:
   - running/stopped status, from the last quote's age;
