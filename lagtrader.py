@@ -545,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--real-money", action="store_true",
                    help="with --shadow: send every 'would_send' order to Kalshi PRODUCTION (real money), within "
                         "executor.LiveLimits; needs KALSHI_LIVE_API_KEY / KALSHI_LIVE_PRIVATE_KEY_PATH")
-    p.add_argument("--live-max-orders", type=int, default=100, help="real-money sends per UTC day")
+    p.add_argument("--live-max-orders", type=int, default=200, help="real-money sends per UTC day")
     p.add_argument("--live-stop-file", default="/var/lib/tradingbot/LIVE_STOP",
                    help="if this file exists, no real-money order is sent")
     p.add_argument("--shadow-bankroll", type=float, default=ShadowLimits.bankroll)

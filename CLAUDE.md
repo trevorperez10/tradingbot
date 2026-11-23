@@ -638,8 +638,8 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
   hourly timer) from Kalshi results.
 - `LiveLimits`, checked on **real** fills before every send, on top of every shadow limit: $5.25 per order as sent,
   $20 open per match, $100 open in total (orders whose response was lost count at their worst case for 24h), $20
-  settled loss per UTC day, **$50 total settled loss: stops for good** (persisted, survives restarts), 100 orders a
-  day, 3 failed sends in a row halt the session, stop file `/var/lib/tradingbot/LIVE_STOP`, no smoke orders.
+  settled loss per UTC day, **$50 total settled loss: stops for good** (persisted, survives restarts), 200 orders a
+  day (100 until Nov 23 2026: the user raised it after it bound every day, at 16:18 and 19:45 UTC on Nov 21-22), 3 failed sends in a row halt the session, stop file `/var/lib/tradingbot/LIVE_STOP`, no smoke orders.
 - A definite one-market rejection (`executor.MARKET_REJECTIONS`: `trading_is_paused`, `market_inactive`,
   `market_closed`, any 4xx; nothing is placed) doesn't count toward the breaker: that market gets no orders for
   `market_pause_s` (300s), logged `stopped` / "market paused". Added Nov 19 2026 (user's OK) after three 409

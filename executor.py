@@ -264,7 +264,7 @@ class LiveLimits:
     max_daily_loss: float = 20.0       # settled real P&L since 00:00 UTC; at or below -this, no orders until tomorrow
     max_total_loss: float = 50.0       # settled real P&L since the stage began; at or below -this, stop for good
     max_price: float = 0.97
-    max_orders_per_day: int = 100
+    max_orders_per_day: int = 200       # 100 until Nov 23 2026; raised by the user once it bound every day
     max_consecutive_errors: int = 3
     market_pause_s: float = 300.0
     stop_file: str = "/var/lib/tradingbot/LIVE_STOP"
