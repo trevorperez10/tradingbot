@@ -21,7 +21,7 @@ ssh "$TARGET" "set -e
 
 echo "== code"
 rsync -az --delete --exclude '.venv/' --exclude '.git/' --exclude '__pycache__/' --exclude '.pytest_cache/' \
-  --exclude '*.db' --exclude '*.db-*' --exclude 'research/' --exclude '.claude/' ./ "$TARGET:$APP/"
+  --exclude '*.db' --exclude '*.db-*' --exclude 'research/' --exclude 'tax/' --exclude '.claude/' ./ "$TARGET:$APP/"
 
 echo "== python environment"
 ssh "$TARGET" "set -e; cd $APP
@@ -38,15 +38,16 @@ ssh "$TARGET" "set -e; cd $APP
 echo "== service"
 ssh "$TARGET" "set -e
   sudo cp $APP/deploy/lagtrader.service $APP/deploy/lagtrader-settle.service $APP/deploy/lagtrader-settle.timer \
-    $APP/deploy/lagtrader-dashboard.service $APP/deploy/lagtrader-tennis.service \
+    $APP/deploy/lagtrader-dashboard.service $APP/deploy/pmus-logger.service \
     $APP/deploy/tax-ledger.service $APP/deploy/tax-ledger.timer /etc/systemd/system/
   sudo systemctl daemon-reload
   sudo systemctl enable lagtrader >/dev/null
   sudo systemctl enable --now lagtrader-settle.timer >/dev/null
   sudo systemctl enable --now tax-ledger.timer >/dev/null
   sudo systemctl restart lagtrader
-  sudo systemctl enable lagtrader-tennis >/dev/null
-  sudo systemctl restart lagtrader-tennis
+  sudo systemctl disable --now lagtrader-tennis >/dev/null 2>&1 || true   # retired Nov 25 2026 (its data stays)
+  sudo systemctl enable pmus-logger >/dev/null
+  sudo systemctl restart pmus-logger
   sudo systemctl enable lagtrader-dashboard >/dev/null
   sudo systemctl restart lagtrader-dashboard
   sleep 20

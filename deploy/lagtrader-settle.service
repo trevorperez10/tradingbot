@@ -8,7 +8,6 @@ Type=oneshot
 User=bot
 WorkingDirectory=/opt/tradingbot
 ExecStart=/opt/tradingbot/.venv/bin/python -u lagtrader.py --settle --db /var/lib/tradingbot/lag_trades.db
-ExecStart=/opt/tradingbot/.venv/bin/python -u lagtrader.py --settle --db /var/lib/tradingbot/lag_tennis.db
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/tradingbot

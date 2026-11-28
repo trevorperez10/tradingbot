@@ -2,10 +2,10 @@
 
     streamlit run dashboard.py
     DASHBOARD_DB=seeds_50.db streamlit run dashboard.py
-    DASHBOARD_TENNIS_DB=/var/lib/tradingbot/lag_tennis.db ...   # the Tennis tab's DB (default: ./lag_tennis*.db)
+    DASHBOARD_PMUS_DB=/var/lib/tradingbot/pmus.db ...   # the Polymarket US tab's DB (default: ./pmus*.db)
 
-Reads SQLite directly (paper_trades / runs / match_scans / match_results), so it
-shows whatever paper_trader.py, coverage.py or the buttons here have written.
+Tabs: Overview (is everything running, real money, experiments), Real money, Lag bot (the Kalshi paper bot),
+Polymarket US (pmus_logger.py), Archive (the older odds-based tools). Reads SQLite directly.
 """
 
 from __future__ import annotations
@@ -29,8 +29,15 @@ import engine
 import lagtrader
 import metrics
 import paper_trader
+import pmus_cut
+import pmus_paper
+import pmus_quick
+import pmus_score
+import pmus_trader
 from database import TradeDB
+from executor import LiveLimits
 from games import KALSHI_SERIES_GAMES
+from pmus_logger import PmusDB
 
 SERIES = "#2a78d6"      # categorical slot 1 (blue)
 KALSHI = "#eb6834"      # categorical slot 2 (orange)
@@ -72,7 +79,7 @@ def load_lag(path: str, mtime: float) -> tuple[pd.DataFrame, pd.DataFrame, dict 
                 db.shadow_orders_df())
 
 
-# What the Lag test tab reads from lag_quotes. The replay-only columns (Polymarket bid/ask/last, depth) stay on disk.
+# What the Lag bot tab reads from lag_quotes. The replay-only columns (Polymarket bid/ask/last, depth) stay on disk.
 LAG_VIEW_COLS = ("run_id", "ts", "ticker", "event_id", "outcome_index", "in_play", "fair_prob", "poly_spread",
                  "kalshi_ask", "ask_size", "kalshi_bid", "edge", "match_title", "side", "start_ts")
 # A busy day is ~80k quotes an hour. On the server (900 MB cap) 6 busy hours peaked at 783 MB, so the largest
@@ -131,14 +138,20 @@ def load_lag_marks(path: str, tickers: tuple[str, ...], mtime: float) -> pd.Data
         return db.latest_lag_quotes_df(list(tickers))
 
 
+def trade_dbs() -> list[str]:
+    """Database files the sidebar and the Lag bot tab may open. The tennis test is retired and the Polymarket US
+    logger has its own format and tab."""
+    return [f for f in sorted(glob.glob("*.db")) if not any(x in Path(f).name for x in ("tennis", "pmus"))]
+
+
 def lag_db(selected: str) -> str | None:
-    """The DB the Lag test tab reads: the selected one if it has lag quotes, else whichever DB here has the newest
+    """The DB the Lag bot tab reads: the selected one if it has lag quotes, else whichever DB here has the newest
     quote (a fresh `deploy/pull_db.sh` copy of the server's beats an old local session)."""
     newest: dict[str, float] = {}
-    for path in dict.fromkeys([selected, *sorted(glob.glob("*.db"))]):
+    for path in dict.fromkeys([selected, *trade_dbs()]):
         if selected in newest:
             break
-        if not os.path.exists(path) or "tennis" in Path(path).name:   # tennis has its own tab
+        if not os.path.exists(path):
             continue
         try:
             with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con:
@@ -179,7 +192,7 @@ def ordered_settled(trades: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
 
 def sidebar() -> tuple[str, list[str] | None, bool, int]:
     st.sidebar.title("Paper Desk")
-    dbs = sorted({*glob.glob("*.db"), os.environ.get("DASHBOARD_DB", "paper_trades.db")})
+    dbs = sorted({*trade_dbs(), os.environ.get("DASHBOARD_DB", "paper_trades.db")})
     default = os.environ.get("DASHBOARD_DB", "paper_trades.db")
     path = st.sidebar.selectbox("Database", dbs, index=dbs.index(default))
     data = load(path, db_mtime(path))
@@ -188,7 +201,8 @@ def sidebar() -> tuple[str, list[str] | None, bool, int]:
     run_ids = list(dict.fromkeys([*runs["run_id"], *data["trades"]["run_id"]]))
     labels = {r: f"seed {int(s)} · {r}" if pd.notna(s) else r
               for r, s in zip(runs["run_id"], runs["seed"])} if len(runs) else {}
-    scope = st.sidebar.radio("Runs", ["All", "Latest", "Pick"], horizontal=True)
+    scope = st.sidebar.radio("Runs", ["All", "Latest", "Pick"], horizontal=True,
+                             help="Which runs the Archive tab counts. The other tabs have their own controls.")
     selected: list[str] | None = None
     if scope == "Latest" and run_ids:
         selected = run_ids[-1:]
@@ -732,7 +746,7 @@ def pnl_view(t: pd.DataFrame, path: str | None, run: str) -> None:
         tooltip=[alt.Tooltip("time:T", format="%H:%M:%S UTC", formatType="utc"), "series:N", alt.Tooltip("value:Q", format="$,.2f")])
     zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color=MUTED, strokeDash=[2, 2]).encode(y="y:Q")
     st.altair_chart((zero + chart).properties(height=260), width="stretch")
-    st.caption("Expected is the edge each fill had when taken. Marked uses real P&L for settled fills and the latest "
+    st.caption("Expected is the edge the bot claimed when it bought. It has proved far too optimistic: measured a minute later, about nothing is left of it (Nov 25). Marked uses real P&L for settled fills and the latest "
                "Polymarket price for open ones. Only Realized is money; the others are estimates. Fills on one match "
                "move together, so a single match can swing all three.")
 
@@ -807,14 +821,51 @@ def load_live(path: str, mtime: float) -> pd.DataFrame:
         return db.live_orders_df()
 
 
+def real_pnl(orders: pd.DataFrame) -> pd.DataFrame:
+    """Settled real-money orders in settlement order, with the running total."""
+    done = orders[(orders["fill_count"].fillna(0) > 0) & orders["settled_ts"].notna()].sort_values("settled_ts")
+    return done.assign(time=pd.to_datetime(done["settled_ts"], unit="s", utc=True), total=done["pnl"].cumsum())
+
+
+def real_money_metrics(orders: pd.DataFrame) -> dict:
+    lim, done = LiveLimits(), real_pnl(orders)
+    midnight = pd.Timestamp.now(tz="UTC").normalize().timestamp()
+    today = float(done.loc[done["settled_ts"] >= midnight, "pnl"].sum())
+    filled = orders[orders["fill_count"].fillna(0) > 0]
+    g = done.groupby("event_id")[["cost", "pnl"]].sum()
+    roi = g["pnl"].sum() / g["cost"].sum() if len(g) and g["cost"].sum() > 0 else float("nan")
+    se = (((g["pnl"] - roi * g["cost"]) ** 2).sum() ** 0.5 / g["cost"].sum()) if len(g) > 2 else float("nan")
+    return {"total": float(done["pnl"].sum()), "today": today, "open": float(filled.loc[filled["settled_ts"].isna(), "cost"].sum()),
+            "matches": len(g), "roi": roi, "se": se, "to_stop": lim.max_total_loss + float(done["pnl"].sum()),
+            "to_daily_stop": lim.max_daily_loss + today, "last": float(orders["created_ts"].max()) if len(orders) else None,
+            "paused": os.path.exists(lim.stop_file)}
+
+
+def real_pnl_chart(orders: pd.DataFrame, height: int = 220) -> None:
+    d = real_pnl(orders)
+    if d.empty:
+        st.info("No real-money order has settled yet.")
+        return
+    line = alt.Chart(d).mark_line(interpolate="step-after", strokeWidth=2, color=SERIES).encode(
+        x=alt.X("time:T", title="Settled (UTC)", scale=alt.Scale(type="utc")), y=alt.Y("total:Q", title="Real P&L ($)"),
+        tooltip=[alt.Tooltip("time:T", format="%b %d %H:%M", formatType="utc"), "ticker:N", alt.Tooltip("pnl:Q", format="+.2f"),
+                 alt.Tooltip("total:Q", format="+.2f")])
+    zero = alt.Chart(pd.DataFrame({"y": [0.0]})).mark_rule(color=MUTED, strokeDash=[3, 3]).encode(y="y:Q")
+    st.altair_chart((zero + line).properties(height=height), width="stretch")
+
+
 def live_view(orders: pd.DataFrame) -> None:
     """Real-money orders (executor.LiveExecutor): what was sent to Kalshi production, what filled, what it made."""
     if orders.empty:
+        st.info("No real-money orders in this database.")
         return
+    lim, m = LiveLimits(), real_money_metrics(orders)
     st.subheader("Real money (tiny live stage)")
-    st.caption("Orders sent to Kalshi with real money, the same decisions as shadow mode, within hard limits: $5.25 an "
-               "order, $20 a match, $100 open, $20 daily loss, and a $50 total-loss stop. Halt at once with "
-               "`touch /var/lib/tradingbot/LIVE_STOP` on the server.")
+    st.caption(f"Orders sent to Kalshi with real money, the same decisions as shadow mode, within hard limits: ${lim.max_order_usd:.2f} an "
+               f"order, ${lim.max_match_usd:.0f} a match, ${lim.max_open_usd:.0f} open, ${lim.max_daily_loss:.0f} daily loss, and a "
+               f"permanent stop once settled P&L is back to ${-lim.max_total_loss:+.0f} (the $159.98 starting balance). Halt at once with `touch {lim.stop_file}` on the server.")
+    if m["paused"]:
+        st.warning("Paused: the stop file is present, so no real orders are sent.")
     sent = orders[orders["status"] != "stopped"]
     ok = orders[orders["status"] == "accepted"]
     filled = ok[ok["fill_count"].fillna(0) > 0]
@@ -827,11 +878,22 @@ def live_view(orders: pd.DataFrame) -> None:
                delta_arrow="off")
     row.metric("Spent", f"${filled['cost'].sum():,.2f}",
                f"${filled.loc[filled['settled_ts'].isna(), 'cost'].sum():,.2f} open", delta_color="off", delta_arrow="off")
-    row.metric("Settled P&L", _cents(done["pnl"].sum()) if len(done) else "–",
+    row.metric("Real P&L", _cents(done["pnl"].sum()) if len(done) else "–",
                f"ROI {done['pnl'].sum() / done['cost'].sum():+.1%} on {done['event_id'].nunique()} matches"
                if len(done) else "nothing settled yet", delta_color="off", delta_arrow="off")
+    real_pnl_chart(orders)
+    if len(done):
+        day = done.assign(day=pd.to_datetime(done["created_ts"], unit="s", utc=True).dt.strftime("%b %d"),
+                          first=done["created_ts"]).groupby("day").agg(
+            first=("first", "min"), orders=("cost", "size"), matches=("event_id", "nunique"), cost=("cost", "sum"), pnl=("pnl", "sum")).reset_index()
+        st.markdown("**By day** (UTC, by when the order was sent)")
+        st.dataframe(day.sort_values("first", ascending=False).assign(roi=lambda d: d["pnl"] / d["cost"]).drop(columns="first"), hide_index=True,
+                     width="stretch", column_config={
+            "day": "Day", "orders": "Filled orders", "matches": "Matches", "cost": st.column_config.NumberColumn("Cost", format="dollar"),
+            "pnl": st.column_config.NumberColumn("P&L", format="dollar"), "roi": st.column_config.NumberColumn("ROI", format="percent")})
     recent = orders.sort_values("created_ts", ascending=False).head(50).assign(
         time=lambda d: pd.to_datetime(d["created_ts"], unit="s", utc=True))
+    st.markdown("**Last 50 orders**")
     st.dataframe(recent[["time", "ticker", "status", "price", "count", "fill_count", "avg_fill_price", "cost",
                          "latency_ms", "error", "result", "pnl"]], hide_index=True, width="stretch", column_config={
         "time": st.column_config.DatetimeColumn("Time (UTC)", format="MMM D HH:mm:ss"), "status": "Status",
@@ -1124,206 +1186,543 @@ def lag_view(sessions: pd.DataFrame, trades: pd.DataFrame, load_quotes: Callable
 
 
 # --------------------------------------------------------------------------
-# Tennis (lagtrader.py --sport tennis --favourites): two paper strategies plus the every-ask tests
+# Polymarket US logger (pmus_logger.py): does a gap last long enough to buy?
 # --------------------------------------------------------------------------
 
-TENNIS_SINCE = pd.Timestamp("2026-11-14 22:21:00", tz="UTC").timestamp()   # tennis service went live
-TENNIS_DECIDE = {"matches": 150, "days": 14, "t": 2.5}                      # pre-registered in CLAUDE.md
-FAV_MIN_ASK, FAV_MAX_ASK = lagtrader.FavConfig.min_ask, lagtrader.FavConfig.max_ask
-TENNIS_MIN_FAIR = 0.65                                                      # the tennis lag bot's --min-side-fair
-STRATEGY_NAMES = {"polymarket": "Polymarket gap (1-4%, fav 65%+)", "kalshi_fav": "Kalshi favourites (flat $5)"}
-TOUR_NAMES = {"KXATPMATCH": "ATP", "KXWTAMATCH": "WTA", "KXATPCHALLENGERMATCH": "ATP Challenger",
-              "KXWTACHALLENGERMATCH": "WTA Challenger"}
-
-
-def tennis_db() -> str | None:
-    env = os.environ.get("DASHBOARD_TENNIS_DB")
+def pmus_db() -> str | None:
+    env = os.environ.get("DASHBOARD_PMUS_DB")
     if env:
         return env if os.path.exists(env) else None
-    found = [p for p in glob.glob("lag_tennis*.db") if os.path.exists(p)]
+    found = [p for p in glob.glob("pmus*.db") if os.path.exists(p)]
     return max(found, key=db_mtime) if found else None
 
 
 @st.cache_data(ttl=5, show_spinner=False, max_entries=2)
-def load_tennis_asks(path: str) -> pd.DataFrame:
-    """The every-ask sample (a trigger-kept table, cheap to read). Refreshed once a minute, not on every flush."""
-    with TradeDB(path) as db:
-        return db.lag_minute_asks_df()
+def load_pmus(path: str, mtime: float) -> dict:
+    with PmusDB(path) as db:
+        now = time.time()
+        return {"status": db.status(), "signals": db.signals(), "recent": db.recent(now - 60), "sizes": db.sizes(now - 86400),
+                "matches": db.matches(), "paper": db.paper(), "paper_one_side": db.paper(one_side=True), "quick": db.quick(), "quick_start": db.quick_start(), "cut": db.cut(), "cut_start": db.cut_start(),
+                "orders": pmus_trader.OrderDB(db.conn).frame()}
 
 
-load_tennis_asks = st.cache_data(ttl=60, show_spinner=False, max_entries=2)(load_tennis_asks)
+@st.cache_data(ttl=5, show_spinner=False, max_entries=2)
+def load_pmus_quotes(path: str, cid: str, mtime: float) -> pd.DataFrame:
+    with PmusDB(path) as db:
+        q = db.quotes(cid)
+    return q[q["ts"] >= q["ts"].max() - 3600] if len(q) else q
 
 
-def load_tennis(path: str, mtime: float) -> dict:
-    """Everything the Tennis tab shows. All small: fills, sessions, one in-play ask per market per minute, and the
-    latest session's last 2 minutes of quotes for the board."""
-    with TradeDB(path) as db:
-        sessions = db.lag_sessions_df()
-        feed = db.feed_status_df()
-        beat = feed[feed["source"] == "lagtrader"]
-        board = pd.DataFrame()
-        if len(sessions):
-            last = sessions.iloc[-1]
-            board = db.lag_quotes_df(last["run_id"], since_ts=last["last"] - LIVE_WINDOW_S, columns=LAG_VIEW_COLS)
-        return {"sessions": sessions, "trades": db.trades_df(),
-                "beat": beat.iloc[0].to_dict() if len(beat) else None, "board": board}
+def pmus_age(status: dict | None) -> float | None:
+    return None if not status else time.time() - status["updated_ts"]
 
 
-def tour_of(ticker: str) -> str:
-    return TOUR_NAMES.get(str(ticker).split("-", 1)[0], "Other")
+def pmus_verdict_line(v: dict) -> tuple[str, str]:
+    """(short label, one sentence) for the fixed rule's state."""
+    if v["verdict"] == "PASS":
+        return "PASS", f"Passed at look {v['look']}: gaps lasted and kept value. This earns a paper test on match results, nothing more."
+    if v["verdict"] == "FAIL":
+        return "FAIL", f"Failed at look {v['look']}: what's left after a second isn't worth {pmus_score.MIN_LEFT:.0%}."
+    return "Collecting", (f"Day {v['days']:.1f} of {pmus_score.MIN_DAYS:.0f}, {v['matches']} of {pmus_score.MIN_MATCHES} matches with a fill. "
+                          f"No decision before both are reached (final look at day {pmus_score.MAX_DAYS:.0f}).")
 
 
-def _t_by_match(pnl: pd.Series) -> float:
-    return pnl.mean() / (pnl.std() / len(pnl) ** 0.5) if len(pnl) > 2 and pnl.std() > 0 else float("nan")
+def paper_verdict_line(v: dict) -> tuple[str, str]:
+    if v["verdict"] == "PASS":
+        return "PASS", f"Passed on match results (look at {v['look']} matches). Real money would still need the price rule to pass and your decision."
+    if v["verdict"] == "FAIL":
+        return "FAIL", f"Failed on match results (look at {v['look']} matches)."
+    nxt = next((n for n in pmus_paper.LOOKS if v["matches"] < n), pmus_paper.LOOKS[-1])
+    return "Collecting", f"{v['matches']} of {nxt} settled matches to the next look, day {v['days']:.1f} of {pmus_paper.MAX_DAYS:.0f}."
 
 
-def paper_summary(t: pd.DataFrame, name: str) -> dict:
-    done = t[t["status"] == "settled"]
-    pm = done.groupby("event_id")["pnl"].sum()
-    cost = done["total_cost"].sum()
-    return {"strategy": name, "kind": "Paper fills", "fills": len(t), "matches": t["event_id"].nunique(),
-            "settled matches": len(pm), "cost": t["total_cost"].sum(), "pnl": done["pnl"].sum(),
-            "roi": done["pnl"].sum() / cost if cost else float("nan"),
-            "expected": (done["edge"] * done["total_cost"]).sum() / cost if cost else float("nan"),
-            "t": _t_by_match(pm), "open": t.loc[t["status"] != "settled", "total_cost"].sum()}
+def paper_view(t: pd.DataFrame, start: float, one: pd.DataFrame | None = None) -> None:
+    """The $1,000 paper account (pmus_paper.py), with the one-side-per-match version beside it."""
+    st.caption(f"Pretend buys of every gap that was still there a second later: the contracts actually on offer (at most {pmus_paper.MAX_CONTRACTS}, or "
+               f"{pmus_paper.FALLBACK} when the size is unknown), at most ${pmus_paper.MATCH_CAP:.0f} open per match, held to the result, after the rebated fee. "
+               "Updated about every 5 minutes. It ignores our own effect on prices and other bots. Rules fixed before any trade settled (`pmus_paper.py`).")
+    s, full = pmus_paper.stats(t), pmus_paper.stats(t, "pnl_full", "full_cost")
+    label, text = paper_verdict_line(pmus_paper.verdict(t, start, time.time()))
+    (st.success if label == "PASS" else st.error if label == "FAIL" else st.info)(f"**{label}.** {text}")
+    if t.empty:
+        st.caption("No paper trade yet.")
+        return
+    open_ = t[t["status"] == "open"]
+    cash = pmus_paper.BANKROLL + s["pnl"] - open_["cost"].sum()
+    row = st.container(horizontal=True, gap="medium")
+    row.metric("Paper P&L (settled)", _cents(s["pnl"]), f"ROI {s['roi']:+.1%} ± {s['se']:.1%}, {s['matches']} matches" if s["matches"] > 1 else f"{s['matches']} matches",
+               delta_color="off", delta_arrow="off", help="± is one standard error by match")
+    row.metric("Paper trades", len(t), f"${t['cost'].sum():,.2f} bought", delta_color="off", delta_arrow="off")
+    row.metric("Open", f"${open_['cost'].sum():,.2f}", f"${cash:,.2f} cash", delta_color="off", delta_arrow="off")
+    row.metric("Typical trade", f"{t['contracts'].median():.0f} contracts", f"{t['size_seen'].notna().mean():.0%} with a size reading", delta_color="off", delta_arrow="off")
+    row.metric("Without the fee rebate", _cents(full["pnl"]) if full["matches"] else "–", "same trades, full fee", delta_color="off", delta_arrow="off")
+    if one is not None:
+        o = pmus_paper.stats(one)
+        ov = pmus_paper.verdict(one, start, time.time())["verdict"]
+        st.caption(f"**One side per match** (what Polymarket US allows, and what the trader does: no buying the other team while holding one): "
+                   f"{len(one)} trades ({len(t) - len(one)} fewer), settled P&L {_cents(o['pnl'])}"
+                   + (f", ROI {o['roi']:+.1%} ± {o['se']:.1%} on {o['matches']} matches" if o["matches"] > 1 else "")
+                   + f"; same rule: {ov}. The account above stays the verdict of record (its rule was fixed first).")
+    d = t[t["status"] == "settled"].sort_values("result_ts")
+    if len(d):
+        d = d.assign(time=pd.to_datetime(d["result_ts"], unit="s", utc=True), balance=pmus_paper.BANKROLL + d["pnl"].cumsum())
+        st.altair_chart(alt.Chart(d).mark_line(interpolate="step-after", strokeWidth=2, color=KALSHI).encode(
+            x=alt.X("time:T", title="Settled (UTC)", scale=alt.Scale(type="utc")), y=alt.Y("balance:Q", title="Settled balance ($)", scale=alt.Scale(zero=False)),
+            tooltip=[alt.Tooltip("time:T", format="%b %d %H:%M", formatType="utc"), "title:N", alt.Tooltip("pnl:Q", format="+.2f"), alt.Tooltip("balance:Q", format=",.2f")]
+        ).properties(height=200), width="stretch")
+    x = t.sort_values("ts", ascending=False).head(50)
+    x = x.assign(when=pd.to_datetime(x["ts"], unit="s", utc=True), buy=x["name0"].where(x["side"] == 0, x["name1"]))
+    st.dataframe(x[["when", "game", "buy", "price", "contracts", "size_seen", "cost", "status", "pnl"]], hide_index=True, width="stretch", column_config={
+        "when": st.column_config.DatetimeColumn("Bought (UTC)", format="MMM D HH:mm:ss"), "game": "Game", "buy": "Buy",
+        "price": st.column_config.NumberColumn("Price", format="%.2f"), "contracts": "Contracts", "size_seen": st.column_config.NumberColumn("On offer", format="%.0f"),
+        "cost": st.column_config.NumberColumn("Cost", format="dollar"), "status": "Status", "pnl": st.column_config.NumberColumn("P&L", format="dollar")})
 
 
-def ask_returns(a: pd.DataFrame) -> pd.DataFrame:
-    """Every-ask sample, resolved markets only, as a 1-contract buy held to the result after Kalshi's fee."""
-    a = a[a["result"].isin(["yes", "no"])]
-    cost = a["kalshi_ask"] + engine.KALSHI_TAKER_FEE_RATE * a["kalshi_ask"] * (1 - a["kalshi_ask"])
-    return a.assign(ret=(a["result"] == "yes") / cost - 1)
+def quick_verdict_line(v: dict) -> tuple[str, str]:
+    if v["verdict"] == "PASS":
+        return "PASS", f"Passed at look {v['look']}: the gap could be bought and sold back at a profit on paper. Real money still needs your decision."
+    if v["verdict"] == "FAIL":
+        return "FAIL", f"Failed at look {v['look']}: selling after 3 minutes doesn't clear {pmus_quick.MIN_ROI:.0%}."
+    nxt = next((n for n in pmus_quick.LOOKS if v["matches"] < n), pmus_quick.LOOKS[-1])
+    return "Collecting", (f"Day {v['days']:.1f}, {v['matches']} of {nxt} matches bought. No decision before day {pmus_quick.MIN_DAYS:.0f} "
+                          f"(last one at day {pmus_quick.MAX_DAYS:.0f}).")
 
 
-def every_ask_summary(a: pd.DataFrame, name: str) -> dict:
-    pm = a.groupby("event_id")["ret"].mean()
-    return {"strategy": name, "kind": "Every ask (1 a minute)", "fills": len(a), "matches": a["event_id"].nunique(),
-            "settled matches": len(pm), "cost": float("nan"), "pnl": float("nan"),
-            "roi": a["ret"].mean() if len(a) else float("nan"), "expected": float("nan"), "t": _t_by_match(pm),
-            "open": float("nan")}
+def quick_table(t: pd.DataFrame) -> None:
+    x = t.sort_values("ts", ascending=False).head(50)
+    x = x.assign(when=pd.to_datetime(x["ts"], unit="s", utc=True), buy=x["name0"].where(x["side"] == 0, x["name1"]), held=x["exit_ts"] - x["ts"])
+    st.dataframe(x[["when", "game", "buy", "price", "contracts", "bid", "held", "status", "pnl"]], hide_index=True, width="stretch", column_config={
+        "when": st.column_config.DatetimeColumn("Bought (UTC)", format="MMM D HH:mm:ss"), "game": "Game", "buy": "Buy",
+        "price": st.column_config.NumberColumn("Bought at", format="%.2f"), "contracts": "Contracts", "bid": st.column_config.NumberColumn("Bid when sold", format="%.2f"),
+        "held": st.column_config.NumberColumn("Held", format="%.0f s"), "status": "Status", "pnl": st.column_config.NumberColumn("P&L", format="dollar")})
 
 
-def kalshi_fav(a: pd.DataFrame) -> pd.Series:
-    return a["kalshi_ask"].between(FAV_MIN_ASK - 1e-9, FAV_MAX_ASK + 1e-9)
+def quick_view(t: pd.DataFrame, start: float | None) -> None:
+    """The quick-sell paper account (pmus_quick.py)."""
+    if start is None:
+        st.info("Not set up in this database yet: the logger starts it on its next run.")
+        return
+    st.caption(f"The same pretend buys, sold on Polymarket US {pmus_quick.HOLD_S / 60:.0f} minutes later at the price someone was bidding, after both fees. Only matches scheduled "
+               f"to start after {pd.to_datetime(start, unit='s', utc=True):%b %d %H:%M} UTC count, because 3 minutes was chosen from earlier ones. If no one bids, the trade is "
+               "held to the result. Rules fixed before any counted trade (`pmus_quick.py`).")
+    label, text = quick_verdict_line(pmus_quick.verdict(t, start, time.time()))
+    (st.success if label == "PASS" else st.error if label == "FAIL" else st.info)(f"**{label}.** {text}")
+    if t.empty:
+        st.caption("No counted trade yet: no match scheduled after that time has had a gap.")
+        return
+    s, full = pmus_quick.stats(t), pmus_quick.stats(t, "pnl_full", "full_cost")
+    row = st.container(horizontal=True, gap="medium")
+    row.metric("Quick-sell P&L", _cents(s["pnl"]), f"ROI {s['roi']:+.1%} ± {s['se']:.1%}, {s['matches']} matches" if s["matches"] > 1 else f"{s['matches']} matches",
+               delta_color="off", delta_arrow="off", help="± is one standard error by match")
+    n = t["status"].value_counts()
+    row.metric("Quick-sell trades", len(t), f"{n.get('sold', 0)} sold, {n.get('held', 0)} held to the result, {n.get('open', 0)} open", delta_color="off", delta_arrow="off")
+    row.metric("Money traded", f"${t['cost'].sum():,.2f}", "bought so far", delta_color="off", delta_arrow="off")
+    row.metric("Quick-sell without the rebate", _cents(full["pnl"]) if full["matches"] else "–", "same trades, full fees", delta_color="off", delta_arrow="off")
+    d = pmus_quick.closed(t).sort_values("exit_ts")
+    if len(d):
+        d = d.assign(time=pd.to_datetime(d["exit_ts"], unit="s", utc=True), balance=pmus_paper.BANKROLL + d["pnl"].cumsum())
+        st.altair_chart(alt.Chart(d).mark_line(interpolate="step-after", strokeWidth=2, color=SERIES).encode(
+            x=alt.X("time:T", title="Closed (UTC)", scale=alt.Scale(type="utc")), y=alt.Y("balance:Q", title="Balance ($)", scale=alt.Scale(zero=False)),
+            tooltip=[alt.Tooltip("time:T", format="%b %d %H:%M", formatType="utc"), "title:N", alt.Tooltip("pnl:Q", format="+.2f"), alt.Tooltip("balance:Q", format=",.2f")]
+        ).properties(height=190), width="stretch")
+    quick_table(t)
 
 
-def lag_rule(a: pd.DataFrame) -> pd.Series:
-    spread_ok = a["poly_spread"].notna() & (a["poly_spread"] <= BOT_MAX_SPREAD + 1e-9)
-    return a["edge"].between(0.01 - 1e-9, 0.04 + 1e-9) & (a["fair_prob"] >= TENNIS_MIN_FAIR - 1e-9) & spread_ok
+def cut_verdict_line(v: dict) -> tuple[str, str]:
+    if v["verdict"] == "PASS":
+        return "PASS", f"Passed at look {v['look']}. Real money would still need your decision."
+    if v["verdict"] == "FAIL":
+        return "FAIL", f"Failed at look {v['look']}."
+    nxt = next((n for n in pmus_cut.LOOKS if v["matches"] < n), pmus_cut.LOOKS[-1])
+    return "Collecting", (f"Day {v['days']:.1f}, {v['matches']} of {nxt} matches bought. No decision before day {pmus_cut.MIN_DAYS:.0f} "
+                          f"(last one at day {pmus_cut.MAX_DAYS:.0f}).")
 
 
-def tennis_view(path: str | None) -> None:
+def cut_view(t: pd.DataFrame, start: float | None) -> None:
+    """The cut-losers paper account (pmus_cut.py)."""
+    if start is None:
+        st.info("Not set up in this database yet: the logger starts it on its next run.")
+        return
+    st.caption(f"The same pretend buys. {pmus_quick.HOLD_S / 60:.0f} minutes later, a trade that would sell at a loss is sold; one in profit is held to the result. "
+               f"Only matches scheduled to start after {pd.to_datetime(start, unit='s', utc=True):%b %d %H:%M} UTC count. Results depend on who wins, so this is "
+               "noisy: expect hundreds of matches before it can decide. Rules fixed before any counted trade (`pmus_cut.py`).")
+    label, text = cut_verdict_line(pmus_cut.verdict(t, start, time.time()))
+    (st.success if label == "PASS" else st.error if label == "FAIL" else st.info)(f"**{label}.** {text}")
+    if t.empty:
+        st.caption("No counted trade yet: no match scheduled after that time has had a gap.")
+    else:
+        s, full = pmus_cut.stats(t), pmus_cut.stats(t, "pnl_full", "full_cost")
+        n = t["status"].value_counts()
+        row = st.container(horizontal=True, gap="medium")
+        row.metric("Cut-losers P&L", _cents(s["pnl"]), f"ROI {s['roi']:+.1%} ± {s['se']:.1%}, {s['matches']} matches" if s["matches"] > 1 else f"{s['matches']} matches",
+                   delta_color="off", delta_arrow="off", help="± is one standard error by match")
+        row.metric("Cut-losers trades", len(t), f"{n.get('sold', 0)} cut, {n.get('held', 0)} held to the result, {n.get('open', 0)} open", delta_color="off", delta_arrow="off")
+        row.metric("Cut-losers without the rebate", _cents(full["pnl"]) if full["matches"] else "–", "same trades, full fees", delta_color="off", delta_arrow="off")
+        quick_table(t)
+
+
+def pmus_trader_metrics(o: pd.DataFrame, mode: str, now: float | None = None) -> dict | None:
+    """Orders, fills, P&L and room to the stops for one mode of the Polymarket US trader (pmus_orders)."""
+    g = o[o["mode"] == mode] if len(o) else o
+    if g is None or g.empty:
+        return None
+    now = time.time() if now is None else now
+    lim = pmus_trader.PmusLimits()
+    att, f = g[g["status"] != "blocked"], g[g["status"] == "filled"]
+    s = f[f["settled_ts"].notna()]
+    by = s.groupby("cid")[["pnl", "cost"]].sum()
+    n, cost = len(by), float(by["cost"].sum())
+    roi = float(by["pnl"].sum()) / cost if cost else 0.0
+    se = float((((by["pnl"] - roi * by["cost"]) ** 2).sum() * n / max(n - 1, 1)) ** 0.5 / cost) if cost and n > 1 else float("nan")
+    day0 = pd.Timestamp(now, unit="s", tz="UTC").normalize().timestamp()
+    today = float(s.loc[s["settled_ts"] >= day0, "pnl"].sum())
+    total = float(s["pnl"].sum())
+    return {"orders": len(att), "filled": len(f), "fill_rate": len(f) / len(att) if len(att) else float("nan"),
+            "bought": float(f["cost"].sum()), "total": total, "matches": n, "roi": roi, "se": se, "today": today,
+            "open": float(f.loc[f["settled_ts"].isna(), "cost"].sum()), "fees": float(f["fee"].sum()),
+            "to_daily_stop": lim.max_daily_loss + today, "to_stop": lim.max_total_loss + total,
+            "unknown": int(g["status"].isin(["error", "pending"]).sum()), "rejected": int((g["status"] == "rejected").sum()),
+            "blocked": g.loc[g["status"] == "blocked", "block_reason"].value_counts().head(5).to_dict(),
+            "last": float(att["ts"].max()) if len(att) else None}
+
+
+HELD_BACK = {"holds_other_side": "already holds the other team", "match cap": "match limit reached", "open cap": "open limit reached",
+             "daily loss": "daily loss stop", "daily order cap": "daily order limit", "stop file": "stop file", "market paused": "market paused",
+             "rebate ended": "rebate ended", "no_limit": "no price clears the edge", "size": "under 1 contract"}
+
+
+def held_back(blocked: dict) -> str:
+    return "Held back: " + ", ".join(f"{HELD_BACK.get(k, k)} ({v})" for k, v in blocked.items())
+
+
+def pmus_orders_table(o: pd.DataFrame, n: int = 50) -> None:
+    last = o[o["status"] != "blocked"].sort_values("ts", ascending=False).head(n)
+    if last.empty:
+        return
+    last = last.assign(when=pd.to_datetime(last["ts"], unit="s", utc=True))
+    st.dataframe(last[["when", "mode", "game", "slug", "fair", "ask", "limit_cost", "status", "fill_qty", "fill_px", "cost", "pnl"]],
+                 hide_index=True, width="stretch", column_config={
+        "when": st.column_config.DatetimeColumn("Sent (UTC)", format="MMM D HH:mm:ss"), "mode": "Mode", "game": "Game", "slug": "Market",
+        "fair": st.column_config.NumberColumn("Global", format="percent"), "ask": st.column_config.NumberColumn("US ask", format="percent"),
+        "limit_cost": st.column_config.NumberColumn("Limit", format="%.2f"), "status": "Status",
+        "fill_qty": st.column_config.NumberColumn("Contracts", format="%.2f"), "fill_px": st.column_config.NumberColumn("Price", format="%.2f"),
+        "cost": st.column_config.NumberColumn("Cost", format="$%.2f"), "pnl": st.column_config.NumberColumn("P&L", format="$%.2f")})
+
+
+def pmus_trader_metrics_row(m: dict, live: bool) -> None:
+    lim = pmus_trader.PmusLimits()
+    row = st.container(horizontal=True, gap="medium")
+    roi = f"ROI {m['roi']:+.1%}" + (f" ± {m['se']:.1%}" if m["matches"] > 2 else "") + f" on {m['matches']} matches"
+    row.metric("Settled P&L", _cents(m["total"]), roi, delta_color="off", delta_arrow="off", help="± is one standard error by match")
+    row.metric("Orders", f"{m['orders']:,}", f"{m['filled']:,} filled ({m['fill_rate']:.0%})", delta_color="off", delta_arrow="off")
+    row.metric("Open now", f"${m['open']:,.2f}", f"${m['bought']:,.2f} bought in all", delta_color="off", delta_arrow="off")
+    row.metric("Today (UTC)", _cents(m["today"]), f"${max(m['to_daily_stop'], 0):,.2f} before the ${lim.max_daily_loss:.0f} daily stop",
+               delta_color="off", delta_arrow="off")
+    if live:
+        row.metric("Before the final stop", f"${max(m['to_stop'], 0):,.2f}", f"stops for good at -${lim.max_total_loss:.0f} settled",
+                   delta_color="off", delta_arrow="off")
+
+
+def pmus_real_money(o: pd.DataFrame) -> None:
+    """Top of the tab: the real-money trader (pmus_orders, mode live) against the fixed stop rules."""
+    lim = pmus_trader.PmusLimits()
+    st.subheader("Real money")
+    m = pmus_trader_metrics(o, "live") if len(o) else None
+    if m is None:
+        st.info("Off: no real-money orders in this database. The trader runs in shadow mode (below, under Tests).")
+        return
+    paused = os.path.exists(lim.stop_file)
+    st.caption(("**Paused** (stop file present). " if paused else "") +
+               f"An IOC order when Polymarket US is {pmus_score.MIN_EDGE:.0%}+ cheaper than global after the rebated fee: "
+               f"${lim.order_usd:.0f} an order, ${lim.max_match_usd:.0f} a match, ${lim.max_open_usd:.0f} open, one team per match. "
+               f"Real orders stop on {pd.Timestamp(lim.rebate_until, unit='s', tz='UTC'):%b %d %Y} when the fee rebate ends.")
+    pmus_trader_metrics_row(m, live=True)
+    cmp = pmus_trader.live_vs_shadow(o)
+    notes = []
+    if cmp:
+        notes.append("**Stop rule** (real vs shadow since the first real order): " + cmp.split(": ", 1)[1])
+    notes.append(f"Fees paid ${m['fees']:,.2f}; 70% (${0.7 * m['fees']:,.2f}) comes back as Polymarket's weekly rebate and isn't in the P&L.")
+    if m["unknown"]:
+        notes.append(f"**{m['unknown']} order(s) with no final answer yet** (lost response or still pending): they count at full size "
+                     "for 24h; check with `executor.py pmus-reconcile`.")
+    if m["rejected"]:
+        notes.append(f"{m['rejected']} rejected by the exchange (that market is paused 5 min each time).")
+    for n in notes:
+        st.caption(n)
+    if m["blocked"]:
+        st.caption(held_back(m["blocked"]))
+    pmus_orders_table(o[o["mode"] == "live"], 20)
+
+
+def pmus_tests_table(d: dict, stat: dict, sig: pd.DataFrame) -> None:
+    """One row per Polymarket US test: what it asks, where it stands, its fixed verdict."""
+    now = time.time()
+    rows = []
+    pm = lambda x: (f"{x['roi']:+.1%} ± {x['se']:.1%} on {x['matches']} matches" if x["matches"] > 1 else f"{x['matches']} matches")
+
+    p = pmus_score.pooled(sig, "left60")
+    label, text = pmus_verdict_line(pmus_score.verdict(sig, stat["started_ts"], now))
+    rows.append(("Price test (the fixed rule)", "Is a gap still there a second later, and worth 1%+ a minute on?",
+                 f"{p['mean']:+.1%} ± {p['se']:.1%} left after 60s, {p['matches']} matches" if p["matches"] > 1 else "–", label, text))
+    t = d["paper"]
+    q = pmus_paper.stats(t)
+    label, text = paper_verdict_line(pmus_paper.verdict(t, stat["started_ts"], now))
+    rows.append(("Hold to the end (paper, verdict of record)", "Buy every gap, hold to the result. Does it make money?",
+                 f"{_cents(q['pnl'])}, ROI {pm(q)}", label, text))
+    one = d.get("paper_one_side")
+    if one is not None and len(one):
+        o1 = pmus_paper.stats(one)
+        rows.append(("Hold to the end, one team per match", "The same, but never both teams (what the trader can do).",
+                     f"{_cents(o1['pnl'])}, ROI {pm(o1)}", "Info", "Same looks as the paper account; not a verdict."))
+    if d["quick_start"] is not None:
+        qs = pmus_quick.stats(d["quick"])
+        label, text = quick_verdict_line(pmus_quick.verdict(d["quick"], d["quick_start"], now))
+        rows.append(("Quick-sell at 3 minutes", "Sell back after 3 minutes instead of holding.", f"{_cents(qs['pnl'])}, ROI {pm(qs)}", label, text))
+    if d["cut_start"] is not None:
+        cs = pmus_cut.stats(d["cut"])
+        label, text = cut_verdict_line(pmus_cut.verdict(d["cut"], d["cut_start"], now))
+        rows.append(("Cut losers at 3 minutes", "Sell only the trades losing after 3 minutes.", f"{_cents(cs['pnl'])}, ROI {pm(cs)}", label, text))
+    sh = pmus_trader_metrics(d.get("orders", pd.DataFrame()), "shadow") if len(d.get("orders", [])) else None
+    if sh is not None:
+        rows.append(("Shadow trader", "The real trader's orders, with simulated fills.",
+                     f"{_cents(sh['total'])}, ROI {sh['roi']:+.1%}" + (f" ± {sh['se']:.1%}" if sh["matches"] > 2 else "") +
+                     f" on {sh['matches']} matches, {sh['fill_rate']:.0%} filled", "Info", "The yardstick for real money's stop rule."))
+    st.table(pd.DataFrame(rows, columns=["Test", "Question", "So far", "Verdict", "Next"]).set_index("Test"))
+    st.caption("± is one standard error by match. Every rule was fixed before its data; details in the sections below.")
+
+
+def price_test_view(d: dict, sig: pd.DataFrame) -> None:
+    st.caption(f"When Polymarket US is at least {pmus_score.MIN_EDGE:.0%} cheaper than global Polymarket after fees, is the price still there a second "
+               "or so later, and what is it worth a minute after that? This test only measures prices. Its rule was fixed before the first "
+               "row was logged (`pmus_score.py`).")
+    price_test_body(d, sig)
+
+
+def pmus_view(path: str | None) -> None:
     if path is None:
-        st.info("No tennis database here. The server writes `/var/lib/tradingbot/lag_tennis.db` (set "
-                "`DASHBOARD_TENNIS_DB`), or run `python lagtrader.py --sport tennis --db lag_tennis.db --favourites`.")
+        st.info("No Polymarket US log here. The server writes `/var/lib/tradingbot/pmus.db` (set `DASHBOARD_PMUS_DB`), or run "
+                "`python pmus_logger.py --seconds 3600 --db pmus.db`.")
         return
-    d = load_tennis(path, db_mtime(path))
-    sessions, trades, beat, board = d["sessions"], d["trades"], d["beat"], d["board"]
-    asks = load_tennis_asks(path)
-    if sessions.empty:
-        st.info(f"`{Path(path).name}` has no tennis quotes yet.")
+    d = load_pmus(path, db_mtime(path))
+    stat, sig = d["status"], d["signals"]
+    if stat is None:
+        st.info("The logger hasn't started on this database yet.")
         return
-    last = sessions["last"].max()
-    age, hb = time.time() - last, beat_age(beat)
+    age = pmus_age(stat)
     if age <= STALE_AFTER_S:
-        st.success(f"Tennis bot running · last quote {age:.0f}s ago · {len(sessions)} session(s) since "
-                   f"{pd.to_datetime(sessions['start'].min(), unit='s', utc=True):%b %d %H:%M} UTC")
-    elif hb is not None and hb <= STALE_AFTER_S:
-        st.info(f"Tennis bot running (checked in {hb:.0f}s ago), no match linked right now. "
-                f"Last quote {age / 60:.0f} min ago.")
+        st.success(f"Logging · checked in {age:.0f}s ago · {int(stat['linked'])} matches linked to Polymarket US, {int(stat['live'])} live now · "
+                   f"{int(stat['errors'])} errors and {int(stat['limited'])} rate limits since it started")
     else:
-        st.warning(f"Tennis bot isn't writing: last quote {age / 60:.0f} min ago. See `deploy/status.sh`.")
+        st.warning(f"The logger last checked in {age / 60:.0f} min ago. It may have stopped: see `deploy/status.sh`.")
+    orders = d.get("orders", pd.DataFrame())
+    pmus_real_money(orders)
+    st.subheader("Tests")
+    pmus_tests_table(d, stat, sig)
+    with st.expander("Price test details"):
+        price_test_view(d, sig)
+    with st.expander("Hold-to-the-end paper account ($1,000)"):
+        paper_view(d["paper"], stat["started_ts"], d.get("paper_one_side"))
+    with st.expander("Quick-sell paper account ($1,000)"):
+        quick_view(d["quick"], d["quick_start"])
+    with st.expander("Cut-losers paper account ($1,000)"):
+        cut_view(d["cut"], d["cut_start"])
+    with st.expander("Shadow trader"):
+        st.caption("Every order the real trader would send, logged with a simulated fill on the next poll (1-8s later) at the ask then, "
+                   "up to the size on offer. It runs with real money on or off, and is what real results are compared with.")
+        sh = pmus_trader_metrics(orders, "shadow") if len(orders) else None
+        if sh is None:
+            st.info("No shadow orders yet.")
+        else:
+            pmus_trader_metrics_row(sh, live=False)
+            if sh["blocked"]:
+                st.caption(held_back(sh["blocked"]))
+            pmus_orders_table(orders[orders["mode"] == "shadow"])
+    live_prices_view(path, d, sig)
 
-    tours = sorted(set(TOUR_NAMES.values()))
-    shown = st.multiselect("Tours", tours, default=tours, key="tennis_tours")
-    if len(trades):
-        trades = trades[trades["ticker"].map(tour_of).isin(shown)]
-    asks = asks[asks["ticker"].map(tour_of).isin(shown)] if len(asks) else asks
-    r = ask_returns(asks) if len(asks) else asks.assign(ret=[])
 
-    st.subheader("Strategies")
-    rows = [paper_summary(trades[trades["sharp_source"] == src] if len(trades) else trades, name)
-            for src, name in STRATEGY_NAMES.items()]
-    rows += [every_ask_summary(r[kalshi_fav(r)], f"Kalshi ask {FAV_MIN_ASK:.0%}-{FAV_MAX_ASK:.0%} (any gap)"),
-             every_ask_summary(r[r["fair_prob"] >= TENNIS_MIN_FAIR - 1e-9], "Polymarket 65%+ (any gap)"),
-             every_ask_summary(r[lag_rule(r)], "Polymarket gap rule"),
-             every_ask_summary(r, "Every in-play ask (baseline)")]
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
-        "strategy": "Strategy", "kind": "Measured on",
-        "fills": st.column_config.NumberColumn("Fills / asks", format="%d"),
-        "matches": st.column_config.NumberColumn("Matches", format="%d"),
-        "settled matches": st.column_config.NumberColumn("Settled matches", format="%d"),
-        "cost": st.column_config.NumberColumn("Spent", format="dollar"),
-        "pnl": st.column_config.NumberColumn("Settled P&L", format="dollar"),
-        "roi": st.column_config.NumberColumn("Return", format="percent",
-                                             help="Paper: settled P&L / settled cost. Every ask: mean 1-contract return"),
-        "expected": st.column_config.NumberColumn("Expected", format="percent",
-                                                  help="Edge at fill. For the favourites trader it is the assumed 4.5%"),
-        "t": st.column_config.NumberColumn("t (by match)", format="%.2f"),
-        "open": st.column_config.NumberColumn("Open", format="dollar")})
-    fav_r = r[kalshi_fav(r)]
-    days = (time.time() - TENNIS_SINCE) / 86400
-    st.caption(
-        f"**Decision rule, fixed before the data (CLAUDE.md):** after at least {TENNIS_DECIDE['days']} days and "
-        f"{TENNIS_DECIDE['matches']} settled matches, Kalshi favourites pass only if both the paper fills and every "
-        f"ask in {FAV_MIN_ASK:.0%}-{FAV_MAX_ASK:.0%} are positive with t ≥ {TENNIS_DECIDE['t']} by match, in both "
-        f"halves. Now: day {days:.1f} of {TENNIS_DECIDE['days']}, {fav_r['event_id'].nunique()} settled matches in the "
-        "every-ask sample. Count matches, not fills: one match is one bet. Results are cached hourly by the server's "
-        "settle job (markets quiet for 30 min).")
+def price_test_body(d: dict, sig: pd.DataFrame) -> None:
+    stat = d["status"]
+    v = pmus_score.verdict(sig, stat["started_ts"], time.time())
+    label, text = pmus_verdict_line(v)
+    (st.success if label == "PASS" else st.error if label == "FAIL" else st.info)(f"**{label}.** {text}")
+    p, r = pmus_score.pooled(sig, "left60"), pmus_score.pooled(sig, "result_ret")
+    pm = lambda x: f"± {x['se']:.1%}, {x['buys']} buys on {x['matches']} matches" if x["matches"] > 1 else f"{x['buys']} buys so far"
+    row = st.container(horizontal=True, gap="medium")
+    row.metric("Gaps seen", len(sig), f"in {sig['cid'].nunique()} match{'es' if sig['cid'].nunique() != 1 else ''}" if len(sig) else "none yet", delta_color="off", delta_arrow="off")
+    row.metric("Still there 1s+ later", f"{sig['filled'].mean():.0%}" if len(sig) else "–", "at the same price or better", delta_color="off", delta_arrow="off")
+    row.metric("Value left after 60s", f"{p['mean']:+.1%}" if p["matches"] else "–", pm(p) if p["matches"] else "needs a fill", delta_color="off", delta_arrow="off")
+    row.metric("Held to the result", f"{r['mean']:+.1%}" if r["matches"] else "–", pm(r) if r["matches"] else "nothing settled", delta_color="off", delta_arrow="off",
+               help="Not part of the rule: far too noisy at this sample size.")
+    if len(sig):
+        a, b = pmus_score.halves(sig)
+        rows = [{"after": n, **{k: x[k] for k in ("buys", "matches", "mean", "se", "t")}} for n, c in
+                (("10 seconds", "left10"), ("60 seconds (the rule)", "left60"), ("5 minutes", "left300"), ("the result", "result_ret"))
+                for x in [pmus_score.pooled(sig, c)] if x["matches"]]
+        if rows:
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+                "after": "Value left after", "buys": "Buys", "matches": "Matches", "mean": st.column_config.NumberColumn("Mean", format="percent"),
+                "se": st.column_config.NumberColumn("± 1 SE", format="percent"), "t": st.column_config.NumberColumn("t", format="%.2f")})
+            st.caption(f"Pooled over $1 buys, errors by match. Halves by match start (60s): {a:+.1%} / {b:+.1%}. A pass needs at least "
+                       f"{pmus_score.MIN_LEFT:+.0%}, t ≥ {pmus_score.MIN_T:.0f} and both halves positive.")
+        sz = d["sizes"]
+        if len(sz):
+            st.caption(f"Size on offer in the last day, median: {sz['ask_size'].median():,.0f} contracts at the best ask, {sz['ask_2c'].median():,.0f} within 2c "
+                       f"({len(sz)} samples; the book endpoint is cached, so sizes can be up to about half a minute old).")
 
-    st.subheader("Kalshi favourites by gap to Polymarket")
-    st.caption("Every in-play ask priced 65-95c on Kalshi, grouped by how it compares with the Polymarket mid (edge "
-               "after Kalshi's fee if Polymarket is right). The backtest found +4-5% in every band, including when "
-               "Kalshi was dearer: if that holds, these rows are all positive.")
-    if fav_r.empty:
-        st.info("No resolved favourite asks yet: markets settle after the match, and results are fetched hourly.")
+
+def live_prices_view(path: str, d: dict, sig: pd.DataFrame) -> None:
+    st.subheader("Prices right now")
+    rec = d["recent"]
+    if rec.empty:
+        st.info("No linked match is live on Polymarket US right now.")
     else:
-        bands = pd.cut(fav_r["edge"], [-1, -0.04, -0.02, 0, 0.02, 0.04, 10], right=False)
-        g = [{"gap band": str(b), "asks": len(x), "matches": x["event_id"].nunique(), "return": x["ret"].mean(),
-              "t": _t_by_match(x.groupby("event_id")["ret"].mean())} for b, x in fav_r.groupby(bands, observed=True)]
-        st.dataframe(pd.DataFrame(g), hide_index=True, width="stretch", column_config={
-            "gap band": "Edge vs Polymarket", "asks": "Asks", "matches": "Matches",
-            "return": st.column_config.NumberColumn("Return", format="percent"),
-            "t": st.column_config.NumberColumn("t (by match)", format="%.2f")})
+        b = rec.sort_values("ts").groupby("cid").tail(1)
+        us_mid = (b["us_bid"] + b["us_ask"]) / 2
+        b = b.assign(g=(b["g_bid"] + b["g_ask"]) / 2, us=us_mid.where(b["side0"] == 0, 1 - us_mid), us_spread=b["us_ask"] - b["us_bid"],
+                     ago=time.time() - b["ts"], status=b["live"].map({1: "Live", 0: "Not live"}), vs=b["name0"] + " vs " + b["name1"])
+        b["gap"] = b["us"] - b["g"]
+        st.dataframe(b.sort_values(["status", "game"])[["game", "vs", "status", "g", "us", "gap", "us_spread", "ago"]], hide_index=True,
+                     width="stretch", column_config={
+            "game": "Game", "vs": st.column_config.TextColumn("Match (chance is the first team's)", width="medium"), "status": "Status",
+            "g": st.column_config.NumberColumn("Global", format="percent"), "us": st.column_config.NumberColumn("US", format="percent"),
+            "gap": st.column_config.NumberColumn("US − global", format="percent"),
+            "us_spread": st.column_config.NumberColumn("US spread", format="percent"), "ago": st.column_config.NumberColumn("Updated", format="%.0f s ago")})
 
-    st.subheader("Live board")
-    b = board[(board["in_play"] == 1) & board["ticker"].map(tour_of).isin(shown)] if len(board) else board
-    if b.empty:
-        st.info("No in-play tennis match quoted in the last 2 minutes.")
-    else:
-        b = b.sort_values("ts").groupby("ticker").tail(1)
-        b = b.assign(tour=b["ticker"].map(tour_of),
-                     fav=[("Buys (every 5 min)" if FAV_MIN_ASK - 1e-9 <= a <= FAV_MAX_ASK + 1e-9 else "—")
-                          if pd.notna(a) else "No ask" for a in b["kalshi_ask"]],
-                     lag=["Would buy" if ok else "—" for ok in lag_rule(b)])
-        st.dataframe(b.sort_values(["tour", "match_title", "side"])[
-            ["tour", "match_title", "side", "kalshi_ask", "kalshi_bid", "fair_prob", "edge", "poly_spread", "fav", "lag"]],
-            hide_index=True, width="stretch", column_config={
-                "tour": "Tour", "match_title": "Match", "side": "Player",
-                "kalshi_ask": st.column_config.NumberColumn("Kalshi ask", format="percent"),
-                "kalshi_bid": st.column_config.NumberColumn("Kalshi bid", format="percent"),
-                "fair_prob": st.column_config.NumberColumn("Polymarket", format="percent"),
-                "edge": st.column_config.NumberColumn("Edge vs Polymarket", format="percent"),
-                "poly_spread": st.column_config.NumberColumn("Poly spread", format="percent"),
-                "fav": "Kalshi favourites", "lag": "Polymarket gap"})
+    m = d["matches"]
+    if len(m):
+        names = m.set_index("cid")
+        order = list(dict.fromkeys([*rec["cid"], *(sig.sort_values("ts", ascending=False)["cid"] if len(sig) else [])])) or list(names.index[-5:])
+        pick = st.selectbox("Match", order, format_func=lambda c: f"{names.loc[c, 'game']} · {names.loc[c, 'title']}", key="pmus_match")
+        q = load_pmus_quotes(path, pick, db_mtime(path))
+        if len(q):
+            s0 = names.loc[pick, "side0"]
+            um = (q["us_bid"] + q["us_ask"]) / 2
+            q = q.assign(time=pd.to_datetime(q["ts"], unit="s", utc=True), **{"Global mid": (q["g_bid"] + q["g_ask"]) / 2,
+                                                                              "Polymarket US mid": um if s0 == 0 else 1 - um})
+            q = q.iloc[:: max(1, len(q) // 1500)]
+            long = q.melt(id_vars="time", value_vars=["Global mid", "Polymarket US mid"], var_name="line", value_name="price").dropna()
+            st.altair_chart(alt.Chart(long).mark_line(interpolate="step-after", strokeWidth=1.8).encode(
+                x=alt.X("time:T", title="UTC, last hour of the match", scale=alt.Scale(type="utc"), axis=alt.Axis(format="%H:%M")),
+                y=alt.Y("price:Q", title=f"Chance {names.loc[pick, 'name0']} wins", axis=alt.Axis(format="%"), scale=alt.Scale(zero=False)),
+                color=alt.Color("line:N", title=None, legend=alt.Legend(orient="top"),
+                                scale=alt.Scale(domain=["Global mid", "Polymarket US mid"], range=[SERIES, KALSHI])),
+                tooltip=[alt.Tooltip("time:T", format="%H:%M:%S UTC", formatType="utc"), "line:N", alt.Tooltip("price:Q", format=".1%")]
+            ).properties(height=280), width="stretch")
 
-    st.subheader("Recent paper fills")
-    if trades.empty:
-        st.info("No tennis paper fills yet.")
+    if sig.empty:
+        st.info("No gap of 4% or more yet.")
+        return
+    with st.expander("Last 50 gaps"):
+        g = sig.sort_values("ts", ascending=False).head(50)
+        g = g.assign(when=pd.to_datetime(g["ts"], unit="s", utc=True), buy=g["name0"].where(g["side"] == 0, g["name1"]), got=g["filled"] == 1)
+        st.dataframe(g[["when", "game", "buy", "fair", "ask", "edge", "got", "left10", "left60", "left300", "result_ret"]], hide_index=True,
+                     width="stretch", column_config={
+            "when": st.column_config.DatetimeColumn("Seen (UTC)", format="MMM D HH:mm:ss"), "game": "Game", "buy": "Buy",
+            "fair": st.column_config.NumberColumn("Global", format="percent"), "ask": st.column_config.NumberColumn("US ask", format="percent"),
+            "edge": st.column_config.NumberColumn("Gap after fee", format="percent"), "got": st.column_config.CheckboxColumn("Still there"),
+            "left10": st.column_config.NumberColumn("Left 10s", format="percent"), "left60": st.column_config.NumberColumn("Left 60s", format="percent"),
+            "left300": st.column_config.NumberColumn("Left 5m", format="percent"), "result_ret": st.column_config.NumberColumn("Result", format="percent")})
+
+
+# --------------------------------------------------------------------------
+# Overview
+# --------------------------------------------------------------------------
+
+# One line per idea, newest first. "Running" rows get their live state in overview(); the rest are closed findings
+# (details in CLAUDE.md).
+EXPERIMENTS = [
+    ("Polymarket US gap: does the price last?", "Running", "pmus"),
+    ("Polymarket US gap: sell after 3 minutes", "Running", "quick"),
+    ("Polymarket US gap: cut losers at 3 min, hold winners", "Running", "cut"),
+    ("Polymarket US gap: hold to the end", "Running", "paper"),
+    ("Kalshi lag bot, rule changes A and B", "Running", "Frozen Nov 23: skip sides under 50%, skip gaps over 3%. Verdict at 150 matches, with "
+     "`lag_replay.py --forward` on the laptop. A pass is weak evidence."),
+    ("Kalshi lag bot, real money", "Running", "real"),
+    ("Kalshi liquidity rewards", "Closed", "Rewards about cancel what informed traders take (net +0.1% ± 0.15% a day)."),
+    ("Resting orders on Kalshi esports", "Closed", "In-play makers lose 8-13% on live matches."),
+    ("Forecast model and other retunes", "Closed", "41 rules and a two-venue model: none passed."),
+    ("Wait-and-recheck filter", "Closed", "Passed on history by dollars; didn't replicate on live matches."),
+    ("Best-of-1 vs best-of-3", "Closed", "No difference beyond chance."),
+    ("Tennis", "Closed", "No lag edge and no favourite edge in 3,399 matches; removed from the dashboard."),
+    ("Copying Polymarket traders", "Closed", "Selection is real but doesn't cover costs."),
+]
+
+
+def overview(orders: pd.DataFrame, beat: dict | None, last_quote: float | None, pmus_path: str | None) -> None:
+    p = load_pmus(pmus_path, db_mtime(pmus_path)) if pmus_path else None
+    stat = p["status"] if p else None
+    m = real_money_metrics(orders) if len(orders) else None
+    age = beat_age(beat)
+    st.subheader("Is everything running?")
+    row = st.container(horizontal=True, gap="medium")
+    seen = min([x for x in (age, time.time() - last_quote if last_quote else None) if x is not None], default=None)
+    row.metric("Kalshi lag bot", "–" if seen is None else "Running" if seen <= STALE_AFTER_S else "Not reporting",
+               "never seen here" if seen is None else f"last seen {seen:.0f}s ago" if seen < 600 else f"last seen {seen / 3600:.1f}h ago",
+               delta_color="off", delta_arrow="off")
+    pa = pmus_age(stat)
+    row.metric("Polymarket US logger", "–" if pa is None else "Running" if pa <= STALE_AFTER_S else "Not reporting",
+               "not started" if pa is None else f"{int(stat['live'])} live matches, checked in {pa:.0f}s ago" if pa < 600 else f"last seen {pa / 3600:.1f}h ago",
+               delta_color="off", delta_arrow="off")
+    row.metric("Real-money orders", "–" if m is None else "Paused (stop file)" if m["paused"] else
+               "On" if m["last"] and time.time() - m["last"] < 86400 else "No order in 24h",
+               "none here" if m is None else f"last order {(time.time() - m['last']) / 60:.0f} min ago", delta_color="off", delta_arrow="off")
+
+    pm = pmus_trader_metrics(p["orders"], "live") if p is not None and len(p.get("orders", [])) else None
+    if pm is not None:
+        row.metric("Polymarket US real money", "Paused (stop file)" if os.path.exists(pmus_trader.PmusLimits().stop_file) else
+                   "On" if pm["last"] and time.time() - pm["last"] < 86400 else "No order in 24h",
+                   f"{_cents(pm['total'])} settled on {pm['matches']} matches, ${max(pm['to_stop'], 0):,.2f} before the final stop",
+                   delta_color="off", delta_arrow="off")
+
+    st.subheader("Real money")
+    if m is None:
+        st.info("No real-money orders in this database.")
     else:
-        f = trades.sort_values("fill_ts", ascending=False).head(100)
-        f = f.assign(strategy=f["sharp_source"].map(STRATEGY_NAMES).fillna(f["sharp_source"]),
-                     tour=f["ticker"].map(tour_of), when=pd.to_datetime(f["fill_ts"], utc=True, format="ISO8601"),
-                     result=f["won"].map({1: "Won", 0: "Lost"}).fillna("Void").where(f["status"] == "settled", "Open"))
-        st.dataframe(f[["when", "strategy", "tour", "outcome_name", "fill_price", "fair_prob", "contracts", "total_cost",
-                        "result", "pnl"]], hide_index=True, width="stretch", column_config={
-            "when": st.column_config.DatetimeColumn("Filled (UTC)", format="MMM D HH:mm"),
-            "strategy": "Strategy", "tour": "Tour", "outcome_name": "Player",
-            "fill_price": st.column_config.NumberColumn("Price", format="%.2f"),
-            "fair_prob": st.column_config.NumberColumn("Fair used", format="percent"),
-            "contracts": st.column_config.NumberColumn("Contracts", format="%d"),
-            "total_cost": st.column_config.NumberColumn("Cost", format="dollar"),
-            "result": "Result", "pnl": st.column_config.NumberColumn("P&L", format="dollar")})
+        row = st.container(horizontal=True, gap="medium")
+        row.metric("Real P&L", _cents(m["total"]), f"ROI {m['roi']:+.1%} ± {m['se']:.1%} on {m['matches']} matches" if m["matches"] > 2 else
+                   f"{m['matches']} matches", delta_color="off", delta_arrow="off")
+        row.metric("Today (UTC)", _cents(m["today"]), f"${max(m['to_daily_stop'], 0):,.2f} left before the daily stop", delta_color="off", delta_arrow="off")
+        row.metric("Open now", f"${m['open']:,.2f}", "not settled yet", delta_color="off", delta_arrow="off")
+        row.metric("Left before the final stop", f"${max(m['to_stop'], 0):,.2f}", "stops for good at the starting balance", delta_color="off", delta_arrow="off")
+        real_pnl_chart(orders, 200)
+        st.caption("± is one standard error by match. A range that includes 0 means the result can't be told from break-even.")
+
+    st.subheader("Experiments")
+    rows = []
+    for name, state, note in EXPERIMENTS:
+        if note == "pmus":
+            if stat is None:
+                state, note = "Not started", "The logger hasn't written to this database."
+            else:
+                v = pmus_score.verdict(p["signals"], stat["started_ts"], time.time())
+                label, note = pmus_verdict_line(v)
+                state = "Running" if label == "Collecting" else label
+        elif note == "quick":
+            if stat is None or p["quick_start"] is None:
+                state, note = "Not started", "The logger hasn't set it up in this database."
+            else:
+                label, text = quick_verdict_line(pmus_quick.verdict(p["quick"], p["quick_start"], time.time()))
+                q = pmus_quick.stats(p["quick"])
+                state, note = ("Running" if label == "Collecting" else label), f"{_cents(q['pnl'])} closed on {q['matches']} matches. {text}"
+        elif note == "cut":
+            if stat is None or p["cut_start"] is None:
+                state, note = "Not started", "The logger hasn't set it up in this database."
+            else:
+                label, text = cut_verdict_line(pmus_cut.verdict(p["cut"], p["cut_start"], time.time()))
+                q = pmus_cut.stats(p["cut"])
+                state, note = ("Running" if label == "Collecting" else label), f"{_cents(q['pnl'])} closed on {q['matches']} matches. {text}"
+        elif note == "paper":
+            if stat is None:
+                state, note = "Not started", "The logger hasn't written to this database."
+            else:
+                label, text = paper_verdict_line(pmus_paper.verdict(p["paper"], stat["started_ts"], time.time()))
+                q = pmus_paper.stats(p["paper"])
+                state, note = ("Running" if label == "Collecting" else label), f"{_cents(q['pnl'])} settled on {q['matches']} matches. {text}"
+        elif note == "real":
+            note = "No orders here." if m is None else f"{_cents(m['total'])} on {m['matches']} matches. Stops for good if it falls back to the starting balance."
+            state = "Paused" if m and m["paused"] else state
+        rows.append({"Experiment": name, "State": state, "Where it stands": note})
+    st.table(pd.DataFrame(rows).set_index("Experiment"))     # a table wraps long notes; a dataframe cuts them off
 
 
 # --------------------------------------------------------------------------
@@ -1353,39 +1752,46 @@ def _page(path: str, selected: list[str] | None) -> None:
     if selected is not None:
         trades = trades[trades["run_id"].isin(selected)]
         runs = runs[runs["run_id"].isin(selected)]
-    st.caption(f"`{Path(path).name}` · {trades['run_id'].nunique()} run(s) · {len(trades):,} trades")
-    lag_tab, tennis_tab, compare, perf, trade_tab, feed_tab, cov = st.tabs(
-        ["Lag test", "Tennis", "Kalshi vs books", "Performance", "Trades", "Live feed", "Coverage & matcher"])
-    with tennis_tab, timed("tennis tab"):
-        tennis_view(tennis_db())
+    with timed("lag_db pick"):
+        lag_path = lag_db(path)
+    sessions, lag_trades, beat, shadow_orders, orders = pd.DataFrame(), pd.DataFrame(), None, pd.DataFrame(), pd.DataFrame()
+    mtime = db_mtime(lag_path) if lag_path else 0.0
+    if lag_path is not None:
+        with timed("load_lag"):
+            sessions, lag_trades, beat, shadow_orders = load_lag(lag_path, mtime)
+            orders = load_live(lag_path, mtime)
+    home, money, lag_tab, us_tab, archive = st.tabs(["Overview", "Real money", "Lag bot", "Polymarket US", "Archive"])
+    with home, timed("overview tab"):
+        overview(orders, beat, float(sessions["last"].max()) if len(sessions) else None, pmus_db())
+    with money, timed("real money tab"):
+        live_view(orders)
+        shadow_view(shadow_orders)
     with lag_tab, timed("lag tab"):
-        with timed("lag_db pick"):
-            lag_path = lag_db(path)
         if lag_path is None:
             lag_view(pd.DataFrame(), pd.DataFrame(), lambda run, since: pd.DataFrame())
         else:
             if lag_path != path:
                 st.caption(f"Reading `{Path(lag_path).name}`, the database with the newest lag-test quotes (the "
-                           f"sidebar picks `{Path(path).name}` for the other tabs). Refresh the server copy with "
+                           f"sidebar picks `{Path(path).name}` for the Archive). Refresh the server copy with "
                            "`deploy/pull_db.sh root@HOST`.")
-            mtime = db_mtime(lag_path)
-            with timed("load_lag"):
-                sessions, lag_trades, beat, shadow_orders = load_lag(lag_path, mtime)
 
             def quotes(run, since):
                 with timed("quote window"):
                     return load_lag_quotes(lag_path, run, since, mtime)
             lag_view(sessions, lag_trades, quotes, path=lag_path,
                      load_marks=lambda tickers: load_lag_marks(lag_path, tuple(tickers), mtime), beat=beat)
-            live_view(load_live(lag_path, mtime))
-            shadow_view(shadow_orders)
-    with timed("other tabs"):
-        with compare:
-            compare_view(data["quotes"])
+    with us_tab, timed("polymarket us tab"):
+        pmus_view(pmus_db())
+    with archive, timed("archive tab"):
+        st.caption(f"The older odds-based tools, on the sidebar's database: `{Path(path).name}` · {trades['run_id'].nunique()} run(s) · "
+                   f"{len(trades):,} paper trades. The sidebar's run filter applies here only.")
+        perf, trade_tab, compare, feed_tab, cov = st.tabs(["Performance", "Trades", "Kalshi vs books", "Live feed", "Coverage & matcher"])
         with perf:
             performance(trades, runs)
         with trade_tab:
             trades_view(trades, runs)
+        with compare:
+            compare_view(data["quotes"])
         with feed_tab:
             feed_view(data["feed"], data["scans"], data["results"])
         with cov:

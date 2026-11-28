@@ -34,6 +34,8 @@ caffeinate -i .venv/bin/python lagtrader.py --seconds 3600              # in-pla
 deploy/deploy.sh root@HOST                                              # install / update the always-on server copy of the lag test
 deploy/status.sh root@HOST                                              # is it running, quotes and fills per run
 deploy/pull_db.sh root@HOST                                             # snapshot the server DB to ./lag_trades_server.db
+.venv/bin/python pmus_logger.py --seconds 3600 --db pmus.db             # log Polymarket US vs global prices (free, read-only)
+.venv/bin/python pmus_logger.py --report --db pmus.db                   # progress against the fixed rule
 .venv/bin/python polymarket_client.py --games cs2 --closed --days 2     # list Polymarket matches (free)
 .venv/bin/python view_logs.py                                           # report on every run in paper_trades.db
 ODDS_API_KEY=... .venv/bin/python odds_client.py --list-sports [--all]  # The Odds API sport keys (free call). It has NO esports (checked Nov 2026)
@@ -99,6 +101,7 @@ Max drawdown is computed on bankroll + cumulative realized P&L in fill order. Mo
 | `lagtrader.py` | Live paper test: Polymarket CLOB mid as fair value vs batched Kalshi in-play books, PaperTrader with a max-edge cap, every comparison in `lag_quotes`, `--grade` scores fills and the whole quote set | done + tested; first 3-min live check ok |
 | `lag_replay.py` | Offline variant grid over `lag_quotes`: same execution rules as the bot, train/test split by match, pick on train t-stat, report test | done + tested; needs more settled data |
 | `executor.py` | Demo-exchange executor: `DemoTrader` (signed V2 IOC create, balance, fills; demo hosts only), `DemoExecutor` (PaperTrader hook: shadow decides, then the same order goes to demo, logged in `demo_orders`; stop file, daily cap, error breaker, no POST retry), `reconcile`, CLI `check` / `smoke` / `reconcile` | done + tested; **on the server in demo mode since Nov 15 2026** |
+| `pmus_logger.py` / `pmus_score.py` / `pmus_paper.py` / `pmus_quick.py` | Read-only Polymarket US vs global price log (1.5s) with a pass rule fixed before the first row; `PmusDB` (`pmus.db`), scoring, report. No account, no orders | done + tested; on the server since Nov 25 2026 |
 | `shadow.py` | Shadow mode: for each paper signal, the order a live bot would send (Create Order V2, IOC bid), live risk limits, simulated IOC fill on the book at arrival, `shadow_orders` log + settlement. No network code | done + tested; live on the server from Nov 14 2026 |
 | `metrics.py` | Pure pandas: `summarize`, `per_run`, `distribution`, `max_drawdown` | done + tested |
 | `view_logs.py` | Markdown report; `--run`, `--last` filters; `report()` reused by `--seeds` | done + tested |
@@ -183,7 +186,11 @@ Assumes Pinnacle moves slowly, so only Kalshi is polled quickly.
 ## Dashboard (dashboard.py)
 
 - Run `.venv/bin/streamlit run dashboard.py`. The sidebar picks any `*.db` in the folder, scopes runs (All / Latest / Pick), and has an auto-refresh toggle.
-- **Kalshi vs books** tab (first): latest price for every linked upcoming side from `market_quotes`, with Kalshi and the books on one scale (implied chance, plus odds), gap, edge after fees, verdict, and each book's raw odds. `sweep.py` and `--live` write it from `PaperTrader.on_quote`. A process started before this table existed has to be restarted to fill it. It keeps only the latest row per ticker, no history.
+- Tabs (since Nov 25 2026): **Overview** (is everything running, real money and room to the stops, one line per
+  experiment in `EXPERIMENTS`), **Real money** (live orders, P&L chart, by day, then shadow mode), **Lag bot**,
+  **Polymarket US**, and **Archive** with the older tools as sub-tabs (Performance, Trades, Kalshi vs books, Live feed,
+  Coverage). Close an experiment by editing its `EXPERIMENTS` line. `trade_dbs()` keeps the tennis and pmus files out of the sidebar.
+- **Kalshi vs books** (Archive): latest price for every linked upcoming side from `market_quotes`, with Kalshi and the books on one scale (implied chance, plus odds), gap, edge after fees, verdict, and each book's raw odds. `sweep.py` and `--live` write it from `PaperTrader.on_quote`. A process started before this table existed has to be restarted to fill it. It keeps only the latest row per ticker, no history.
 - **Performance** tab shows results by price source once fallback trades exist. The Trades tab has source and book columns.
 - **Live feed** tab: last sharp fetch time and age, OddsPapi quota left, next check, halt reason, linked markets, and matches in window (from `feed_status`). Also active matched markets and unlinked in-window sharp matches with reason codes, from the latest live matcher scan. A warning shows if status is more than 2 min old (loop not running).
 - **Run simulation** calls `paper_trader.main()` in-process against the selected DB.
@@ -502,10 +509,10 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
   day, restarted by systemd after each day and after any crash (`Restart=always`, 30s). SIGTERM is turned into a
   clean stop, so quotes are flushed and the run recorded.
 - `lagtrader-tennis.service` runs the tennis version (`--sport tennis --min-side-fair 0.65 --favourites`) into its
-  own `lag_tennis.db`, so the esports test is untouched. The dashboard's **Tennis** tab (second) reads it through
-  `DASHBOARD_TENNIS_DB` (locally: the newest `lag_tennis*.db`): both strategies' paper P&L, the every-ask tests
-  (Kalshi favourites, Polymarket 65%+, the gap rule, baseline), favourites by gap band, a live board and recent fills.
-  The esports Lag test tab skips any DB with "tennis" in its name.
+  own `lag_tennis.db`, so the esports test is untouched. Its dashboard tab was removed on Nov 25 2026 (the result it was
+  built on is retracted) and the service was stopped the same day, with the user's OK (`deploy.sh` keeps it disabled; `lag_tennis.db` stays).
+  The dashboard ignores `*tennis*.db`.
+- `pmus-logger.service` runs `pmus_logger.py` into `/var/lib/tradingbot/pmus.db` (see Polymarket US logger).
 - `lagtrader-settle.timer` runs `lagtrader.py --settle` hourly (both DBs), so the server's fills get their P&L without anyone
   logging in.
 - `lagtrader-dashboard.service` runs Streamlit bound to **127.0.0.1:8501 only**, with
@@ -560,7 +567,9 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
 - `deploy/pull_db.sh user@host` takes a SQLite `.backup` snapshot into `/var/tmp`, gzips it and copies it to
   `./lag_trades_server.db`. Then run `lag_replay.py --db lag_trades_server.db`. The dashboard's Lag test tab reads
   whichever local DB has the newest lag quote, so a fresh pull shows up without picking it in the sidebar.
-- Live since Nov 9 2026 on Hetzner Cloud, Nuremberg: Ubuntu 26.04, Python 3.14, 1 vCPU, 2 GB RAM, 38 GB disk. The
+- Live since Nov 9 2026 on Hetzner Cloud, Nuremberg; **moved to Ashburn, VA on Nov 28 2026** (snapshot + rebuild, same
+  disk and services; Polymarket US geolocates requests and saw the old box as DE). Ubuntu 26.04, Python 3.14, 2 vCPU,
+  2 GB RAM, 38 GB disk. From Ashburn: Kalshi ~22 ms, Polymarket CLOB ~110 ms, Polymarket US gateway ~60 ms. The
   full test suite passes on 3.14.
   - `/tmp` is a 955 MB RAM disk there: never stage large files in it (pull_db uses `/var/tmp`).
   - Latency from the server, about 30 ms to Kalshi (CDN edge) and 90 ms to the Polymarket CLOB, is better than the
@@ -638,7 +647,8 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
   hourly timer) from Kalshi results.
 - `LiveLimits`, checked on **real** fills before every send, on top of every shadow limit: $5.25 per order as sent,
   $20 open per match, $100 open in total (orders whose response was lost count at their worst case for 24h), $20
-  settled loss per UTC day, **$50 total settled loss: stops for good** (persisted, survives restarts), 200 orders a
+  settled loss per UTC day, **stops for good once settled P&L is back to $0, i.e. the $159.98 starting balance** (`max_total_loss` 0;
+  $50 until Nov 26 2026, lowered at the user's request; persisted, survives restarts), 200 orders a
   day (100 until Nov 23 2026: the user raised it after it bound every day, at 16:18 and 19:45 UTC on Nov 21-22), 3 failed sends in a row halt the session, stop file `/var/lib/tradingbot/LIVE_STOP`, no smoke orders.
 - A definite one-market rejection (`executor.MARKET_REJECTIONS`: `trading_is_paused`, `market_inactive`,
   `market_closed`, any 4xx; nothing is placed) doesn't count toward the breaker: that market gets no orders for
@@ -664,7 +674,7 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
   preparer, reconciled against Kalshi's own P&L statements (Account -> Tax Info).
 - Server location: Germany is not on Kalshi's restricted-jurisdiction list (Member Agreement, checked via secondary
   sources Nov 16 2026). The account holder is a US resident in the US; the server is only where the bot runs.
-  Moving to a US server (Hetzner Ashburn / Hillsboro, CPX line ~$21/mo) would remove any ambiguity; Polymarket's
+  Moved to Hetzner Ashburn on Nov 28 2026, which removes the ambiguity; Polymarket's
   read-only data works from US IPs (the laptop ran the bot).
 - **Decision rules, fixed Nov 16 2026 before any real fill:**
   - Stop the stage if total settled loss reaches $50 (automatic), or if after ~150 matches the real ROI is below the
@@ -672,6 +682,164 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
   - Compare real vs shadow fill rate and ROI weekly. A real fill rate far below shadow's (other bots taking the asks)
     is a finding in itself, not a reason to loosen limits.
   - Scale above $150 only once paper or live reaches t >= 3 by match, and only by the user's explicit decision.
+
+## Polymarket US logger (pmus_logger.py, pmus_score.py)
+
+Tests the one open question from the Polymarket US backtest: when US is 4%+ cheaper than global after fees, is the price
+still there 1-2 seconds later, and is it worth anything a minute after that? Read-only: no account, key or orders
+(`tests/test_pmus.py::test_the_logger_cannot_trade`). Started Nov 25 2026.
+- **Endpoints, measured from the server (Nov 25 2026):** `/v1/markets/{slug}/book` is CDN-cached (Age 23s seen) and
+  429s above about one request per 2s, so never poll it for prices. The event list `/v2/sports/esports/events` is uncached
+  (`cf-cache-status: DYNAMIC`), lists live matches first with `bestBidQuote` / `bestAskQuote`, and took 100 of 100 polls at
+  1/s. Sizes come from one /book read every 30s, kept with its `transactTime`. The markets WebSocket needs an API key.
+- The caching also means the live measurement of the price-history offset (85-90s) was biased late: the 60-70s rows of
+  the backtest (+2.8% / +4.7%, test t 1.3 / 2.6) are the credible ones.
+- Every 1.5s: one event-list call, one CLOB `POST /books`, one row per linked match that is live or past its start. Links
+  every 5 min (same matcher). Results from Gamma. Matches are re-scored at most every 10 min into `pmus_signals`, so the
+  dashboard never scans the quotes. About 40 MB a day.
+- **Rule, fixed before the first row** (`pmus_score.py` docstring and `test_rule_constants_are_frozen`): value left 60s after a fill that
+  was still there 1s+ later, pooled by buy, errors by match. Look 1 at 5 days and 100 matches with a fill; look 2 at 14
+  days. PASS needs mean >= +1%, t >= 3, both halves positive. A PASS only earns a paper test on match results: on Kalshi a filter
+  passed this kind of price measure and then showed nothing in results.
+- First look: about 10 contracts at the best ask (median of 52 readings, quartiles 3 / 38), so capacity is tiny even if it passes.
+- **Paper account** (`pmus_paper.py`, set up Nov 25 2026 at the user's request so results don't wait for the price rule; the frozen
+  `pmus_score.py` is unchanged). $1,000, every filled gap since the logger started, contracts on offer at that price (max 25, 3 if unknown, 0 if the
+  book says the price was gone), $50 open a match, held to the result, rebated fee (unrebated tracked). The logger reads a match's book
+  once when a gap appears. `PmusDB.rebuild_paper()` replays the whole account from signals, sizes and results into `pmus_paper`
+  whenever something was scored (about every 5 min), so it's repeatable. **Rule fixed before any trade settled:** looks at 300 / 600 / 1,000 settled
+  matches (last look at 60 days), PASS t >= 3.0 / 3.0 / 2.5 with both halves positive, FAIL if the 95% upper bound is below 0 or the
+  last look doesn't pass. Trades before the gap-triggered book reads (about 19:30 UTC on Nov 25) mostly use the 3-contract fallback.
+- **Freshness and direction check** (Nov 25 2026, first 50 minutes): the event-list prices match the book's own `transactTime` best at 0-2s
+  (95% exact), so they're fresh. After a gap Polymarket US moves toward global (+2.5c in 60s, +4.0c in 3 min, SE 0.8-1.4 by match) while
+  global barely moves (-0.5c / +0.7c); the gap was about 0.3c two minutes earlier. Selling at the US bid after 3 min made +4.0% after
+  both rebated fees. 41 fills on 9 matches, and the 3 minutes was picked after seeing it.
+- **Quick-sell account** (`pmus_quick.py`, set up Nov 25 2026 at the user's request): the same buys, sold at the Polymarket US bid at the first poll 181s+ later
+  (until 240s, else held to the result), both fees, 1c worse with no size reading and 2c worse for contracts beyond the bid's size. Counts only matches
+  scheduled to start after `pmus_meta.quick_start` (2026-11-25 19:50:23 UTC) **and first logged after it** (Polymarket reschedules matches; added the same evening with 0 trades
+  counted), so the 9 matches above can't decide it. `pmus_quick_preview` / `pmus_cut_preview` hold the same rules on the other matches: computed, never in a verdict, and not shown on the dashboard (removed Nov 26 2026 at the user's request). Exits are computed with the signals (`pmus_exits`). **Rule
+  fixed before any counted trade:** looks at 100 / 200 matches bought (first buy order), day 3+ (last look day 14), read 6h later so held losers have
+  settled; PASS ROI >= +1%, both halves positive, t >= 3.0 / 2.5; FAIL if the 95% upper bound is below +1% or the last look doesn't pass.
+
+- **Cut-losers account** (`pmus_cut.py`, set up Nov 26 2026 at the user's request): the same buys; at the quick-sell exit, sell only if the bid after the
+  fee is below the cost of a contract, otherwise hold to the result. Picked from six sell-or-hold policies on 30 finished matches (hold all +12.9% +/- 8.0,
+  this +8.7% +/- 4.1, sell all at 3 min +1.5% +/- 1.2), so it counts only matches after `pmus_meta.cut_start` (same first-logged rule; `pmus_cut_preview`
+  for the rest). Choosing when to sell can't create an edge on fair prices: it tests whether holding has one (the side won 59% vs 55% priced) with
+  half the swings. **Rule fixed before any counted trade:** looks at 150 / 300 matches bought, day 7+ (last day 30), read 6h later; PASS ROI > 0,
+  both halves positive, t >= 3.0 / 2.5; FAIL if the 95% upper bound is below 0 or the last look doesn't pass.
+- **Cut-losers backtest** (`research/pmus_cut_backtest.py`, rule fixed before running; `research/pmus_fetch.py` rebuilt the data into
+  `/var/tmp/pmus_hist`; 2,364 linked matches up to Nov 7, independent of the Nov 25-26 choice). **DOES NOT SUPPORT** the rule. At 60s, buying
+  that minute: HOLD +3.1% +/- 1.2 (t 2.7, halves +3.8 / +2.5), SELL at 3 min -4.7% (t -30), CUT -2.3% +/- 0.5 (t -4.6); with the next
+  minute's price: HOLD +3.4% (t 2.3), CUT -3.0% (t -5.1). At 70s HOLD +5.1% / +4.3%, CUT -0.7% / -2.7%. 64-75% of buys get cut: three
+  minutes later the bid is usually below the price paid just from the spread, so "cut losers" mostly sells into the spread and gives up
+  the hold's edge. The live in-sample +8.7% was noise. Holding to the result is the only version with support (on global's price).
+- **Stop-loss backtest** (`research/pmus_stop_backtest.py`, rule fixed before running, same 2,364 matches): sell once the US bid falls
+  to (1 - x) of the price paid, else hold. **DOES NOT SUPPORT any stop.** At 60s, fill I, sale at the next minute: HOLD +3.1%, stop 10%
+  -2.1%, 20% -1.4%, 30% -1.1%, 50% +0.6% (every stop below HOLD by 2.6-5.3 points, paired t -2.6 to -5.1); same order with fill W and at
+  70s. Even a 50% stop triggers on 59% of buys: in-play prices swing that far and often come back. The worst match is still about -19%.
+- **Fixed-price floor** (`research/pmus_floor_backtest.py`, rule fixed before running): sell once the US bid reaches 5 / 10 / 15 / 20c.
+  **DOES NOT SUPPORT any floor.** 60s, fill I, next-minute sale: HOLD +3.1%, 5c +2.3%, 10c +1.8%, 15c +1.7%, 20c +0.3% (paired t -1.4
+  to -2.5). Sides that touched 10c won 8.7%, 15c 12.4%, 20c 19.4%: about what the price said, so the sale only pays spread and fee.
+  Swings don't shrink (most losers reach 5c anyway, so the sale saves a few cents a contract).
+- **Per-match cap** (`research/pmus_cap_backtest.py`, descriptive, no pass rule; $10 a buy in time order, $1,000, Sep 6 - Nov 7,
+  ~2,000 matches; 60s fill I): cap $10 / $25 / $50 / none: P&L $1,675 / $2,555 / $3,036 / $5,015, ROI +8.3 / +5.5 / +3.7 / +3.1%, worst
+  day -$73 / -$167 / -$262 / -$411, max drawdown $155 / $250 / $483 / $453. The first buys of a match earn the most per dollar (same order at 70s
+  and fill W), but that was seen, not tested. Losses are bounded by the cap, not by exits; history has no sizes, so $10 a buy may not fill.
+- **Other sports** (`research/pmus_sports_fetch.py` -> `/var/tmp/pmus_sports`, `research/pmus_sports_backtest.py`, rule fixed before
+  running; Aug 28 - Nov 26 2026). US games link to global by slug (strip `aec-`; global spells women's college basketball `cwbb-`); tennis,
+  UFC and some esports by date + names via Gamma `series_id`. Recent US match-winner types are per sport (`tennis_match_winner`,
+  `ufc_fight_winner`, `basketball_team_full_game_winner`, ...), and this season's NFL games sit under `nfl-week-N` tags (only 20 linked).
+  Fair = global CLOB `/prices-history`, so esports was rerun as the control: **+3.5% (t 3.75, halves +4.9 / +2.1, fill W +3.3%) on 3,931
+  matches**, in line with the prints-based +3.1%, so the method is valid and esports passes again. **No other sport is a lead** (60s, fill I):
+  tennis +0.5% (t 0.8, 4,773 matches, second half -1.5%), college football -1.2%, college basketball -2.4%, NBA -1.9%, MLB -3.2%, NHL -4.6%,
+  women's college basketball -4.9%, UFC -13.9% (61 matches), NFL too few. Soccer (three-way, yes/no per team) wasn't tested. Same at 70s.
+- **Niche leagues** (`research/pmus_niche_fetch.py` -> `/var/tmp/pmus_niche`, `research/pmus_niche_backtest.py`, rule fixed before running,
+  same method; 190 US leagues, at most 1,500 sampled a league; several codes can share one Gamma series, so dedupe by series id or the name
+  matcher sees every candidate twice and links nothing). **No lead.** 60s fill I: lower-tier tennis -7.3% (t -3.5, 3,323 matches; ATP doubles
+  -12%, ITF women -11%), table tennis +0.1% (2,431), non-US basketball -1.2% (653), non-NHL hockey -2.2% (350), cricket -3.8% (62).
+  Closest: **minor esports** (R6, Overwatch, RL, CoD) +59% (t 2.6, 244 matches, both halves and fill W positive) and **darts** +25% (t 2.2,
+  183, second half -1.7%), but the median gap is 9-15c and 5 matches hold 76-77% of the profit: stale prices in thin books. Pickleball +37%
+  (t 0.8), Asian baseball +8% (t 1.1). Lower-tier tennis fill W shows inf (a 0 price in the US history); its I result stands.
+  **Since Nov 27 2026 the logger also logs R6 / Overwatch / Rocket League / CoD** (`MINOR_ESPORTS_SERIES`, `pmus_logger.EXTRA_GAMES`):
+  `PmusDB.signals()` returns only `MAIN_GAMES` (every verdict and the dashboard read it), `signals(extra=True)` the minor games, and
+  `report()` prints them on their own line. Most of these were between seasons on Polymarket US then (last OW match Nov 22, R6 Nov 15).
+- **Why quick-sell trailed its scoping** (Nov 26 2026, 34 counted matches): scoped +2.4% +/- 3.1 before the sale-price penalties (9 matches), counted
+  +0.1% +/- 0.8. US caught up less (+2.5c vs +3.1c in 3 min) and global gave back more (-1.0c vs -0.1c), so the bid minus the price paid (+0.96c) only
+  covers the two rebated fees (0.96c); the 1-2c penalties (half the sales) make it -2.8%. The scoped figure was within its noise.
+
+## Polymarket US trader (pmus_trader.py; shadow since Nov 27 2026)
+
+Built at the user's request before any Polymarket US verdict, so the plumbing is ready if the paper tests pass. **Real
+money on Polymarket US needs the user's own decision** (and their KYC'd account and API key); nothing sends now.
+- API (docs.polymarket.us, checked Nov 27 2026): trading at `https://api.polymarket.us`, headers `X-PM-Access-Key`,
+  `X-PM-Timestamp` (ms, within 30s), `X-PM-Signature` = base64 Ed25519 over `timestamp + METHOD + path` (secret = base64,
+  first 32 bytes the seed). Order: `POST /v2/orders` {marketSlug, side BID/ASK on the YES (long) book, price {value,
+  currency}, quantity, time_in_force IOC}; 200 = accepted with `executions` (fills, `lastShares`, `lastPx`,
+  `commissionNotionalCollected`), 400 = rejected, 503 `ORDER_OUTCOME_UNKNOWN` = look the order up first. Buying the
+  second team is an ASK at 1 - price, fully collateralized (costs the same as buying). **One side per market**: buying the
+  other team nets the position down, so the trader skips it (`holds_other_side`). No test exchange. 25 req/s per IP; a 5s
+  "Order Processing Max Delay Exceeded" reject is a latency reject, not a rate limit. API taker fee 0.0695 x C x p(1-p),
+  70% rebated **weekly** through Dec 31 2026 (sizing uses the full fee).
+- `executor.py` (still the only module that places orders): `PmusAuth`, `PmusTrader(real_money=True)` (host check
+  `require_pmus`; balance, positions, one order; POST never retried, `Idempotency-Key` sent), `pmus_fills`,
+  `pmus_auth_from_env` (`PMUS_LIVE_KEY_ID` + `PMUS_LIVE_SECRET_PATH`), `executor.py pmus-check` (signed reads only).
+  `tests/test_executor.py` enforces it.
+- `pmus_trader.py`: `PmusTraderHook` is called by `PmusLogger(on_poll=)` after every poll (the logger and the frozen
+  rule modules are unchanged and still can't trade). Signal = the frozen `pmus_score.match_signals` on that poll's row,
+  MAIN_GAMES only, one attempt per side per 5 min, 20 a side. IOC limit at the highest price still +4% after the rebated
+  fee, at most 2c over the ask; $5 an order. `PmusLimits` (decided Nov 28 2026, below): $20 a match, $100 open,
+  $20 daily loss, $25 total loss (stops for good), 200 orders a day, 3 failed sends halt, quote older than 3s never sent,
+  stop file `/var/lib/tradingbot/PMUS_STOP`, a 4xx pauses that market 5 min. Shadow fills on the next poll 1-8s later if
+  the ask is no worse, up to the size on offer when a book was read in the last 10s. Settles from Polymarket US's own
+  `/v1/markets/{slug}/settlement`. Everything in `pmus_orders` (mode shadow / live) in `pmus.db`.
+- **One-side paper account** (Nov 27 2026, user's request): `pmus_paper.ledger(..., one_side=True)` -> `pmus_paper_one_side`,
+  same rules and looks, but no buy of the team we don't hold while we hold the other (as the trader does). The frozen
+  account stays the verdict of record (its rule was fixed first). First comparison (day 2.6, 91 settled matches): frozen
+  566 trades +$243 (+8.2% +/- 4.9), one side 379 trades (a third fewer) +$180 (+8.7% +/- 11.6). Same return, but buying both
+  teams was a natural hedge: without it the error by match is more than twice as large.
+- Server: `pmus-logger.service` runs `pmus_trader.py`, shadow unless `/etc/tradingbot/pmus.env` exists (then `$PMUS_FLAG`
+  = `--real-money`). `deploy/status.sh` prints "POLYMARKET US REAL MONEY: ON/off" and the trader report.
+- **Live pieces (built Nov 28 2026, not switched on):** `deploy/enable_pmus.sh root@HOST secret.txt` (checks the file is
+  base64 of 32/64 bytes, asks to type REAL MONEY and the Key ID, installs `/etc/tradingbot/pmus-live.key` + `pmus.env`
+  root:bot 0640, runs `executor.py pmus-check` and removes both if it fails, restarts the service) /
+  `deploy/disable_pmus.sh`. Halt without a restart: `touch /var/lib/tradingbot/PMUS_STOP`.
+  - Order lookup is `GET /v2/order/{id}` (**singular**; the plural path was a bug until Nov 28). It has no executions:
+    fills come from `cumQuantity`, `avgPx`, `commissionNotionalTotalCollected` once `state` is FILLED / CANCELED /
+    EXPIRED / REJECTED (`executor.pmus_order_fill`). Live orders answered `pending` are looked up every 30s
+    (`PmusTraderHook.resolve_pending`). No lookup by client id exists, so a lost response stays `error` (counted at full
+    size for 24h).
+  - `executor.py pmus-reconcile --db pmus.db` (reads only; also logged at each live start) compares net contracts per
+    market (long +, short -) from live filled, unsettled orders with `/v1/portfolio/positions` `netPositionDecimal`
+    (expired skipped), and lists orders of unknown outcome. `/v1/portfolio/activities` trade rows have no order id,
+    side or commission, so positions are the reconcile key. Busted trades (`TRADE_STATE_BUSTED`) reverse a fill.
+  - Fees in the live P&L are the commission actually charged; the 70% rebate arrives weekly as
+    `ACTIVITY_TYPE_TAKER_FEE_REBATE` and isn't in the P&L (the report and dashboard show it separately).
+  - Dashboard: Polymarket US tab, "Trader: orders it sends" (real money and shadow: P&L, ROI ± SE by match, fills,
+    open, today vs the daily stop, room to the final stop, held-back reasons, last 50 orders); Overview shows a
+    "Polymarket US real money" tile once live orders exist.
+  - The server moved to Ashburn on Nov 28 2026 so orders come from a US IP (Polymarket US geolocates requests).
+  - Not built: a tax ledger for Polymarket US (their statements are the record for now).
+  - **Limits decided Nov 28 2026 (user):** the `PmusLimits` defaults are the first live stage's caps: $5 an order (at the
+    un-rebated fee), $20 open a match, $100 open in total, $20 settled loss a UTC day, $25 settled loss in total (then it
+    stops for good), 200 orders a day, 3 failed sends halt, quotes older than 3s never sent. Raising any of them, or
+    switching real money on, needs the user's explicit decision; the key is installed only by the user.
+- **Decision rules for the Polymarket US live stage, fixed Nov 28 2026 before any real order (don't change after looking):**
+  1. Automatic stops: $25 settled total loss (for good), $20 settled loss a UTC day, and **Jan 1 2027 00:00 UTC**
+     (`PmusLimits.rebate_until`): the signal and limit price assume the 70% rebate, so real orders stop when it ends.
+     Going past it needs a confirmed extension and the user's new decision. Shadow keeps running either way.
+  2. Measure: settled P&L with the commission actually charged (the weekly rebate is not counted, which is
+     conservative) over cost, pooled, errors clustered by match. Never one vote per match. Shadow is measured the same
+     way over the same period (orders since the first real one). `pmus_trader.py --report` prints the comparison.
+  3. Stop early (switch to shadow with `deploy/disable_pmus.sh`) once real has 50+ settled matches and its ROI trails
+     shadow's by 2+ standard errors (independent errors combined). The report flags it as "STOP RULE MET".
+  4. Stop if the frozen price rule (`pmus_score`) or the frozen paper account (`pmus_paper`) reaches FAIL at any look.
+  5. Weekly from the first fill, compare real and shadow fill rate and ROI. A real fill rate under half of shadow's
+     (others taking the asks) is a finding, not a reason to loosen limits, widen the limit price or raise the order size.
+  6. No limit goes up unless real results reach t >= 3 by match, and then only by the user's explicit decision.
+- **Real money ON since Nov 28 2026 19:25 UTC** (user installed the key with `enable_pmus.sh`; balance $118.11). The first
+  two real IOCs filled in 185-303 ms, partially (2.91 of 8 and 0.1 of 13 contracts: fills are fractional), and the
+  reconcile was clean. The account also holds the user's own non-esports positions: `pmus_reconcile` compares only
+  `PMUS_BOT_PREFIXES` markets (aec-cs2/dota2/lol/valorant) and markets the bot traded, and lists the rest as
+  `other_positions`.
 
 ## Lag replay (lag_replay.py)
 
@@ -745,6 +913,64 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
   `.venv/bin/python lag_replay.py --db lag_trades_server.db --forward` (expected verdict ~Nov 28).
   Not tested, leads only: CS2 weakest (every ask -0.1%); fills made while already holding the other team -0.3% vs
   +3.0% (both halves, t < 1 each).
+- **Where the edge goes** (Nov 25 2026; 699 real and ~3,700 paper fills against the raw quotes). The bot signals on
+  short Polymarket spikes: a paper fill looks 1.6c cheap, and on the next 1.5s tick Polymarket is already 0.9c lower
+  (per fill; 1.5c per contract, t -14). Value left after 60s: paper -0.2% (se 0.2), real -0.1% (se 0.4) of cost. The claimed
+  ~2% edge at fill is **not** an expected return; don't quote it as one. Results so far: real +0.7% (288 matches,
+  t 0.3), paper +0.7% since Nov 12 (637, t 0.5). Claimed edge doesn't predict what is left (correlation -0.07 paper,
+  -0.15 real). Best-of format explains nothing (90 days: BO1 +0.4% vs BO3 +4.1%, permutation p 0.38; live disagrees).
+  No sizing scheme beat quarter Kelly beyond noise.
+- **Fees:** Kalshi's own fill records (650 real orders) charge the unrounded 0.07 x C x P x (1-P), not a cent round-up:
+  $12.59 paid vs $15.25 under `kalshi_taker_fee`. Paper and shadow are understated ~0.16% of cost and 211 shadow
+  signals were blocked as `fee_rounding`. Not fixed: the frozen forward test uses the same fee math.
+- **Wait-and-recheck filter on 90 days** (`research/lag_filter90.py`, rule and pass criteria fixed before running;
+  Polymarket held 3s, and Kalshi's price for that side not 1c+ lower than 30s earlier). It **passed its own rule**:
+  kept +10.3% (t 3.6, halves +13.2 / +6.1) vs dropped +3.0% by dollars. At our size (the first $20 of each match, in
+  time order): kept +3.5% (t 2.1) vs dropped -0.4% (gap P(<= 0) 0.03), but second half kept +1.2% +/- 2.4. It didn't
+  replicate on live matches: history-method prints kept +0.7% vs dropped +2.6%, paper fills -3.8% vs +2.0%, real
+  +0.8% vs +0.7%. Don't act on it.
+- **Never average returns with one vote per match, or scale a match's total down to a cap.** How many trades a match
+  produces depends on how it unfolds (the losing side drops under 35% and stops being bought), so on simulated
+  no-edge matches that average reports **+2.7%** and the scaled cap +2.4%. Use pooled sums with match-clustered errors,
+  and cap in time order (the first $X of each match). t-stats on per-match P&L **sums** are fine.
+- **History vs live: no real disagreement** (`research/prints_vs_quotes.py`, Nov 25 2026; 896 live matches, every
+  Kalshi and Polymarket trade). Its pre-set verdict ("NOT REACHABLE") used the biased equal weighting and is **void**,
+  as is the "+4.5% per match" it set out to explain. Unbiased: history's live rules make +5.0% +/- 1.4 over every print
+  (big, busy matches) but only **+0.8% +/- 1.5 on the first $20 of each match** (second half -0.9% +/- 2.2).
+  Live since Nov 9: prints +2.2% +/- 2.2, the bot's own quotes -3.6% +/- 2.7 (all $), -1.3% +/- 3.3 (first $20).
+  One $1 buy a market-minute earns 0% +/- 1.4 at the price somebody paid and about -2% at the ask the bot sees 1s later (1.5c
+  higher), at every Polymarket gap. The bot had 71% of the prices on screen beforehand.
+- **Retune / pivot search** (Nov 25 2026; pooled measures, rules fixed first, pick on early matches and check on later).
+  Nothing for Kalshi esports passed:
+  - Static taker rules: 41 price / gap / spread cells on every ask since Nov 9 (226k buys, 903 matches). None reached
+    train t >= 3. Paying the ask loses almost everywhere; the in-play Kalshi spread averages 7.9c.
+  - Linear forecast model on both venues' prices, moves and depth (215k rows, 850 matches): every threshold lost inside
+    train; test 300s markout +0.7c (t 1.8), result +1.2c +/- 1.8. FAIL.
+  - Maker, 24 variants on 90 days (`research/maker_backtest.py`; Polymarket- or Kalshi-anchored; esports maker fee is
+    zero, series `fee_type` "quadratic"; tennis charges makers): in-play loses 1-6% on history and 8-13% on live
+    (t -3 to -6). With the bot's fresh CLOB mid (`research/maker_live.py`): -6% to +1.5% in-play, nothing passes.
+    Conservative: it only counts prints that trade through our price. Pre-match live looks positive (+4% to +20%, t 1-2,
+    small) but the 90-day history contradicts it.
+- **Kalshi liquidity rewards** (`research/lip_study.py`, Nov 25 2026; 260 random running programs, 14 days of public trades
+  and hourly candles). Rules (help center): one snapshot a second; orders at or above the reference price (first level
+  with cumulative size >= target/5) score full, below it x discount^ticks; share of qualifying size per side; needs the
+  target on both sides; US members only; $1 minimum per program; ends Jan 1 2027. New size at the best price does count.
+  Estimated rewards roughly cancel pick-off losses: resting 50 / 100 / 300 a side, net +0.07 / +0.11 / +0.09% of capital
+  a day, t 0.4-0.7 (about -2 to -3c a contract filled at 24h). The "quiet third" PASSED the pre-set rule but **only by
+  look-ahead** (quietness and losses from the same 14 days); chosen on week 1 and measured on week 2 it loses (-0.34 /
+  -0.20 / -0.03% a day) and 61% of "quiet" markets traded. Single book snapshot; no queue model. Not worth pursuing
+  at this account size.
+- **Polymarket US vs global backtest** (`research/pmus_backtest.py`, Nov 25 2026; 2,922 linked CS2 / Dota 2 / LoL matches
+  since Aug 9, one price a minute from public `/v1/price-history`, 0 failed downloads). API taker fee 0.0695 with a 70%
+  rebate through Dec 31 2026 (0.021 net). **Timestamps label the start of the minute:** live books (430s, ~10s
+  sampling) match best at label + 85-90s and global prints at + 70s, so the pre-set run (treating the label as the
+  time) was invalid. Corrected, side >= 35%, gap >= 4%: buying at that minute's price earns +2.8 +/- 1.0 / +4.7 +/- 1.1 /
+  +7.6 +/- 1.0% at offsets 60 / 70 / 85s (test half +1.9 t 1.3 / +4.0 t 2.6 / +7.0 t 4.9). It rises with the offset, as
+  look-ahead would. If the ask must last to the next minute: +2.6 to +3.7%, test t 0.6-1.4, no pass. All the profit is in
+  buys whose price moved toward us within the minute (+13% vs about 0), i.e. a matter of seconds a minute grid can't
+  resolve. By the pre-set rule an I-only pass means "worth logging live", nothing more; the same kind of number on
+  Kalshi turned out unreachable.
+- Kalshi fee docs (`fee_rounding`): direct-member balances round to $0.0001, matching the real fills.
 - Dashboard: `DASHBOARD_DB=lag_trades.db .venv/bin/streamlit run dashboard.py` (or pick the DB in the sidebar).
   A **Lag test** tab appears first whenever the DB has `lag_quotes`. It shows:
   - running/stopped status, from the last quote's age;

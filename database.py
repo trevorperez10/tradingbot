@@ -594,6 +594,9 @@ class TradeDB:
             by_event[r["event_id"]] = by_event.get(r["event_id"], 0.0) + (r["usd"] or 0.0)
         return sum(by_event.values()), by_event
 
+    def live_settled_count(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM live_orders WHERE settled_ts IS NOT NULL").fetchone()[0])
+
     def live_settled_pnl(self, since_ts: float | None = None) -> float:
         sql, params = "SELECT COALESCE(SUM(pnl), 0) FROM live_orders WHERE settled_ts IS NOT NULL", ()
         if since_ts is not None:

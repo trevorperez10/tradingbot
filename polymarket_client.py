@@ -40,7 +40,10 @@ DATA_BASE = "https://data-api.polymarket.com/v2"
 ESPORTS_SERIES = {"cs2": 10310, "lol": 10311, "dota2": 10309, "valorant": 10369}
 # Singles tennis has the same event shape: one "moneyline" market per match, plus set/totals markets.
 TENNIS_SERIES = {"atp": 10365, "wta": 10366}
-POLY_SERIES = ESPORTS_SERIES | TENNIS_SERIES
+# Smaller esports titles (Gamma /sports codes r6siege, ow, rl, codmw; checked Nov 2026). Only the Polymarket US logger
+# reads them, and it keeps them out of every frozen verdict. The keys match Polymarket US slug prefixes.
+MINOR_ESPORTS_SERIES = {"r6": 10432, "ow": 10430, "rl": 10433, "cod": 10427}
+POLY_SERIES = ESPORTS_SERIES | TENNIS_SERIES | MINOR_ESPORTS_SERIES
 GAMMA_PAGE = 100          # Gamma caps `limit` at 100
 GAMMA_MAX_OFFSET = 2000   # larger offsets return 422
 TRADES_PAGE = 1000        # Data API maximum

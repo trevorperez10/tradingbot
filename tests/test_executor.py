@@ -101,6 +101,19 @@ def test_only_executor_can_place_orders_and_only_on_demo():
     assert "if args.real_money:" in lt[i - 200:i]
     for name in ("shadow.py", "kalshi_client.py"):
         assert "PROD_BASE" not in (ROOT / name).read_text()
+    # Polymarket US: the order POST lives only in executor.py, behind real_money=True, built only by executor.py's
+    # signed-read check and pmus_trader.py under --real-money. The logger and the price-rule modules stay read-only.
+    pm_senders = [p.name for p in ROOT.glob("*.py") if ".post(" in p.read_text() and "PMUS_ORDER_PATH" in p.read_text()]
+    assert pm_senders == ["executor.py"]
+    pm_init = src[src.index("class PmusTrader"):src.index("def _read")]
+    assert "if real_money is not True" in pm_init and "require_pmus(PMUS_BASE)" in pm_init
+    pm_builders = sorted(p.name for p in ROOT.glob("*.py") if "PmusTrader(" in p.read_text())
+    assert pm_builders == ["executor.py", "pmus_trader.py"]
+    pt = (ROOT / "pmus_trader.py").read_text()
+    i = pt.index("PmusTrader(pmus_auth_from_env()")
+    assert "if args.real_money:" in pt[i - 200:i] and "api.polymarket.us" not in pt
+    for name in ("pmus_logger.py", "pmus_score.py", "pmus_paper.py", "pmus_quick.py", "pmus_cut.py", "polymarket_us.py"):
+        assert "PmusTrader" not in (ROOT / name).read_text() and "/v2/orders" not in (ROOT / name).read_text()
 
 
 # -- the order request --------------------------------------------------------------------------
@@ -284,7 +297,21 @@ def test_live_daily_and_total_loss_stops(db, auth, tmp_path):
     settle_live_orders(db, {tk: "no"}, now=lambda: later)                           # total now ~ -3.1
     ex2.on_execute(signal(ticker="KXCS2GAME-26NOV131800CD-X", event="poly:cd", fair_ts=day2),
                    book("KXCS2GAME-26NOV131800CD-X", (0.58, 100)))
-    assert len(t2.calls) == 1 and ex2.halted and "total loss" in ex2.halted
+    assert len(t2.calls) == 1 and ex2.halted and "floor" in ex2.halted
+
+
+def test_default_floor_is_the_starting_balance(db, auth, tmp_path):
+    assert LiveLimits().max_total_loss == 0.0
+    ex, t = live(db, auth, [filled(3), filled(3, oid="ex-2")], tmp_path, max_total_loss=0.0, max_daily_loss=100.0)
+    ex.on_execute(signal(), book(TK0, (0.58, 100)))
+    settle_live_orders(db, {TK0: "no"}, now=lambda: NOW.timestamp())                # any settled loss crosses $0
+    tk = "KXCS2GAME-26NOV131800GH-G"
+    ex.on_execute(signal(ticker=tk, event="poly:gh"), book(tk, (0.58, 100)))
+    assert len(t.calls) == 1 and ex.halted and "floor" in ex.halted
+    again, t2 = live(db, auth, [], tmp_path, max_total_loss=0.0)                    # a restart stays stopped
+    tk2 = "KXCS2GAME-26NOV131800JK-J"
+    again.on_execute(signal(ticker=tk2, event="poly:jk"), book(tk2, (0.58, 100)))
+    assert t2.calls == [] and again.halted
 
 
 def test_live_stop_file(db, auth, tmp_path):

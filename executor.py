@@ -18,6 +18,8 @@ Real money (production; credentials KALSHI_LIVE_API_KEY + KALSHI_LIVE_PRIVATE_KE
 
     python executor.py check --real-money          # signed read: real balance (no order)
     python executor.py reconcile --real-money      # real fills vs live_orders
+    python executor.py pmus-check                  # Polymarket US: signed reads (balance, positions), no order
+    python executor.py pmus-reconcile --db pmus.db # Polymarket US: logged live positions vs the exchange (reads only)
     python lagtrader.py --shadow --real-money ...  # every shadow "would_send" goes to production, within LiveLimits
 
 How it decides: `ShadowExecutor` (shadow.py) makes every decision with the live limits. For each `would_send` this
@@ -60,6 +62,19 @@ from kalshi_client import KalshiAuth, KalshiAuthError, KalshiRestClient, result_
 from shadow import ShadowExecutor
 
 log = logging.getLogger(__name__)
+
+# ---- Polymarket US (CFTC DCM): real-money client for pmus_trader.py --real-money ---------------------------------------
+# Checked against docs.polymarket.us Nov 27 2026. Authenticated API https://api.polymarket.us; every request carries
+# X-PM-Access-Key (key id), X-PM-Timestamp (ms, within 30s of server time) and X-PM-Signature = base64(Ed25519 signature
+# of timestamp + METHOD + path), the secret key being base64 whose first 32 bytes are the Ed25519 seed. Orders: POST
+# /v2/orders {marketSlug, side BID|ASK on the YES (long) book, price {value, currency}, quantity, time_in_force}; 200 =
+# accepted, with `executions` (fills, then the IOC's expiry) gathered for up to 5s; 400 = invalid or exchange rejection;
+# 503 with reason ORDER_OUTCOME_UNKNOWN = reconcile by id before anything else. Buying the second team is an ASK (sell
+# YES), fully collateralized: it costs 1 - price a contract, the same as buying. One side per market at a time: buying
+# the other side nets the position down. There is no test exchange.
+PMUS_BASE = "https://api.polymarket.us"
+PMUS_HOSTS = frozenset({"api.polymarket.us"})
+PMUS_ORDER_PATH = "/v2/orders"
 
 DEMO_BASE = "https://external-api.demo.kalshi.co/trade-api/v2"
 DEMO_HOSTS = frozenset({"external-api.demo.kalshi.co", "demo-api.kalshi.co"})
@@ -152,6 +167,155 @@ class LiveTrader(DemoTrader):
             raise NotDemoError("LiveTrader sends real-money orders: construct it with real_money=True")
         self.base_url = require_live(PROD_BASE)
         self._setup(auth, session, timeout)
+
+
+def require_pmus(base_url: str) -> str:
+    host = urlparse(base_url).hostname or ""
+    if urlparse(base_url).scheme != "https" or host not in PMUS_HOSTS:
+        raise NotDemoError(f"refusing {base_url!r}: Polymarket US orders go only to {sorted(PMUS_HOSTS)}")
+    return base_url.rstrip("/")
+
+
+class PmusAuth:
+    """Polymarket US request signing (Ed25519). The secret never leaves this object."""
+
+    def __init__(self, key_id: str, secret_b64: str):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        import base64
+        if not key_id or not secret_b64:
+            raise KalshiAuthError("Polymarket US key id and secret are both required")
+        self.key_id = key_id
+        self._key = ed25519.Ed25519PrivateKey.from_private_bytes(base64.b64decode(secret_b64.strip())[:32])
+        self._b64 = base64.b64encode
+
+    def headers(self, method: str, path: str, now_ms: int | None = None) -> dict[str, str]:
+        ts = str(int(time.time() * 1000) if now_ms is None else now_ms)
+        sig = self._b64(self._key.sign(f"{ts}{method.upper()}{path}".encode())).decode()
+        return {"X-PM-Access-Key": self.key_id, "X-PM-Timestamp": ts, "X-PM-Signature": sig}
+
+
+def pmus_auth_from_env() -> PmusAuth:
+    """Real-money Polymarket US credentials (key id + secret from polymarket.us/developer), installed by the user."""
+    key_id = os.environ.get("PMUS_LIVE_KEY_ID", "")
+    path = os.environ.get("PMUS_LIVE_SECRET_PATH", "")
+    secret = os.environ.get("PMUS_LIVE_SECRET", "")
+    if not key_id or not (path or secret):
+        raise KalshiAuthError("set PMUS_LIVE_KEY_ID and PMUS_LIVE_SECRET_PATH (Polymarket US API key from polymarket.us/developer)")
+    return PmusAuth(key_id, Path(path).expanduser().read_text() if path else secret)
+
+
+class PmusTrader:
+    """Signed Polymarket US calls: one order write (an IOC limit order) and reads (balances, positions, one order).
+    REAL MONEY: needs `real_money=True` spelled out by the caller."""
+
+    def __init__(self, auth: PmusAuth, *, real_money: bool, session: requests.Session | None = None, timeout: float = 6.0):
+        if real_money is not True:
+            raise NotDemoError("PmusTrader sends real-money orders: construct it with real_money=True")
+        self.base_url = require_pmus(PMUS_BASE)
+        self.auth, self.timeout = auth, timeout
+        self.session = session or requests.Session()
+
+    def _read(self, path: str, **params: Any) -> Any:
+        r = self.session.get(self.base_url + path, params=params or None, headers=self.auth.headers("GET", path), timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()
+
+    def create_order(self, body: dict, idempotency_key: str) -> tuple[int | None, dict]:
+        """POST one order. Returns (HTTP status or None on a transport error, parsed body or {"error": ...}). Never
+        retried here: a lost response doesn't mean a lost order (the Idempotency-Key only helps a deliberate resend)."""
+        headers = {**self.auth.headers("POST", PMUS_ORDER_PATH), "Content-Type": "application/json", "Idempotency-Key": idempotency_key}
+        try:
+            resp = self.session.post(self.base_url + PMUS_ORDER_PATH, data=json.dumps(body), headers=headers, timeout=self.timeout)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            return None, {"error": f"{type(exc).__name__}: {exc}"}
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {"error": (resp.text or "")[:500]}
+        return resp.status_code, data if isinstance(data, dict) else {"error": str(data)[:500]}
+
+    def balance(self) -> dict:
+        b = (self._read("/v1/account/balances").get("balances") or [{}])[0]
+        return {k: b.get(k) for k in ("currentBalance", "buyingPower", "openOrders", "unsettledFunds", "currency")}
+
+    def positions(self) -> dict[str, dict]:
+        out, cursor = {}, None
+        while True:
+            d = self._read("/v1/portfolio/positions", limit=100, **({"cursor": cursor} if cursor else {}))
+            out.update(d.get("positions") or {})
+            cursor = d.get("nextCursor")
+            if d.get("eof", True) or not cursor:
+                return out
+
+    def order(self, order_id: str) -> dict:
+        """One order by exchange id. Note the path: /v2/order/{id}, singular (docs.polymarket.us, checked Nov 28 2026)."""
+        return self._read(f"/v2/order/{order_id}").get("order") or {}
+
+    def activities(self, types: tuple[str, ...] = ("ACTIVITY_TYPE_TRADE",), max_pages: int = 20) -> list[dict]:
+        """Newest first. Trade rows carry no order id, side or commission (docs), so reconcile works on positions."""
+        out, cursor = [], None
+        for _ in range(max_pages):
+            d = self._read("/v1/portfolio/activities", limit=100, types=list(types), **({"cursor": cursor} if cursor else {}))
+            out += d.get("activities") or []
+            cursor = d.get("nextCursor")
+            if d.get("eof", True) or not cursor:
+                break
+        return out
+
+
+def pmus_fills(data: dict) -> dict:
+    """Sum an order response's fills: shares, average YES price and commission (dollars)."""
+    n = px = fee = 0.0
+    for e in data.get("executions") or []:
+        if e.get("type") in ("EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL"):
+            q = float(e.get("lastShares") or 0)
+            n += q
+            px += q * float((e.get("lastPx") or {}).get("value") or 0)
+            fee += float((e.get("commissionNotionalCollected") or {}).get("value") or 0)
+    return {"filled": n, "yes_px": px / n if n else None, "fee": fee}
+
+
+# Market slugs the trader can trade (Polymarket US esports match winners: aec-cs2-..., aec-dota2-..., aec-lol-...,
+# aec-valorant-...). Positions in any other market are the account holder's own and are listed, not reconciled.
+PMUS_BOT_PREFIXES = ("aec-cs2-", "aec-dota2-", "aec-lol-", "aec-valorant-")
+PMUS_FINAL_STATES = frozenset({"ORDER_STATE_FILLED", "ORDER_STATE_CANCELED", "ORDER_STATE_REJECTED", "ORDER_STATE_EXPIRED"})
+
+
+def pmus_order_fill(order: dict) -> dict | None:
+    """Fill of a looked-up order ({filled, yes_px, fee}), or None while it isn't final. IOC orders end FILLED, or
+    CANCELED / EXPIRED with whatever part filled (cumQuantity)."""
+    if order.get("state") not in PMUS_FINAL_STATES:
+        return None
+    n = float(order.get("cumQuantity") or 0)
+    px = float((order.get("avgPx") or {}).get("value") or 0)
+    fee = float((order.get("commissionNotionalTotalCollected") or {}).get("value") or 0)
+    return {"filled": n, "yes_px": px if n else None, "fee": fee, "state": order.get("state")}
+
+
+def pmus_reconcile(conn: Any, trader: "PmusTrader") -> dict:
+    """Compare the trader's live log (pmus_orders, mode 'live') with the exchange. Read-only on both sides.
+
+    Expected net position per market = contracts of live orders filled and not yet settled, long side +, short side -.
+    Exchange = netPositionDecimal from /v1/portfolio/positions (expired positions skipped). Orders whose outcome is
+    unknown (status error / pending) are listed, since they can explain a difference."""
+    rows = conn.execute("SELECT slug, us_side, fill_qty, status, order_id, id FROM pmus_orders WHERE mode = 'live' AND "
+                        "((status = 'filled' AND settled_ts IS NULL) OR status IN ('error', 'pending'))").fetchall()
+    want: dict[str, float] = {}
+    unknown = []
+    for slug, us, q, st, oid, rid in rows:
+        if st == "filled":
+            want[slug] = want.get(slug, 0.0) + (q or 0) * (1 if us == 0 else -1)
+        else:
+            unknown.append({"id": rid, "slug": slug, "status": st, "order_id": oid})
+    have = {slug: float(p.get("netPositionDecimal") or p.get("netPosition") or 0)
+            for slug, p in trader.positions().items() if not p.get("expired")}
+    traded = {r[0] for r in conn.execute("SELECT DISTINCT slug FROM pmus_orders WHERE mode = 'live' AND slug IS NOT NULL")}
+    ours = lambda s: s in want or s in traded or s.startswith(PMUS_BOT_PREFIXES)
+    diff = [{"slug": s, "logged": round(want.get(s, 0.0), 4), "exchange": round(have.get(s, 0.0), 4)}
+            for s in sorted(set(want) | set(have)) if ours(s) and abs(want.get(s, 0.0) - have.get(s, 0.0)) > 1e-6]
+    other = {s: q for s, q in sorted(have.items()) if not ours(s) and abs(q) > 1e-6}
+    return {"live_orders_open": len(rows) - len(unknown), "markets_logged": len(want), "markets_on_exchange": len(have),
+            "mismatched": diff, "unknown_outcome_orders": unknown, "other_positions": other, "balance": trader.balance()}
 
 
 # Kalshi error codes that reject one market, not our orders or connection: nothing was placed. Kalshi pauses markets
@@ -262,7 +426,8 @@ class LiveLimits:
     max_match_usd: float = 20.0        # real cost open on one match, both teams
     max_open_usd: float = 100.0        # real cost not yet settled (+ the worst case of orders whose fate is unknown)
     max_daily_loss: float = 20.0       # settled real P&L since 00:00 UTC; at or below -this, no orders until tomorrow
-    max_total_loss: float = 50.0       # settled real P&L since the stage began; at or below -this, stop for good
+    max_total_loss: float = 0.0        # settled real P&L since the stage began; at or below -this, stop for good. $50 until
+                                       # Nov 26 2026, when the user set the floor at the $159.98 starting balance (P&L back to $0)
     max_price: float = 0.97
     max_orders_per_day: int = 200       # 100 until Nov 23 2026; raised by the user once it bound every day
     max_consecutive_errors: int = 3
@@ -294,8 +459,8 @@ class LiveExecutor(DemoExecutor):
             return reason
         L = self.limits
         total = self.db.live_settled_pnl()
-        if total <= -L.max_total_loss:
-            self.halted = f"total loss ${-total:.2f} reached the ${L.max_total_loss:.0f} stop"
+        if total <= -L.max_total_loss and self.db.live_settled_count():   # a fresh account at exactly $0 hasn't fallen to it
+            self.halted = f"settled P&L ${total:+.2f} reached the ${-L.max_total_loss:+.0f} floor (starting balance less ${L.max_total_loss:.0f})"
             return f"halted: {self.halted}"
         day = self.db.live_settled_pnl(since_ts=self._day_start())
         if day <= -L.max_daily_loss:
@@ -377,12 +542,23 @@ def reconcile(db: TradeDB, trader: DemoTrader, since_ts: float | None = None, re
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["check", "smoke", "reconcile"])
+    p.add_argument("cmd", choices=["check", "smoke", "reconcile", "pmus-check", "pmus-reconcile"])
     p.add_argument("ticker", nargs="?")
     p.add_argument("--db", default="lag_trades.db")
     p.add_argument("--real-money", action="store_true", help="production account (check / reconcile only)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.cmd == "pmus-check":                    # signed reads only, no order
+        t = PmusTrader(pmus_auth_from_env(), real_money=True)
+        print(f"POLYMARKET US: signed request OK, balance {t.balance()} (real money), {len(t.positions())} positions")
+        return 0
+    if args.cmd == "pmus-reconcile":                # signed reads only, no order
+        import sqlite3
+        t = PmusTrader(pmus_auth_from_env(), real_money=True)
+        conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+        r = pmus_reconcile(conn, t)
+        print(json.dumps(r, indent=2, default=str))
+        return 1 if r["mismatched"] else 0
     if args.real_money:
         if args.cmd == "smoke":
             p.error("no smoke orders with real money")

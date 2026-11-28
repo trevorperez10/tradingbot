@@ -1,0 +1,28 @@
+[Unit]
+Description=Polymarket US vs global Polymarket price log + trader (pmus_trader.py): shadow, or real money with pmus.env
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+# Public data, its own database. Ends after a day and restarts; day 0 of the fixed rules stays in the database.
+# pmus_trader.py runs the unchanged logger and logs the orders a real bot would send (shadow).
+# Real money (the user's decision): deploy/enable_pmus.sh writes /etc/tradingbot/pmus.env with the user's Polymarket US
+# key and PMUS_FLAG=--real-money. Without that file $PMUS_FLAG is empty and nothing is sent.
+# Halt at once: touch /var/lib/tradingbot/PMUS_STOP.  Back to shadow: deploy/disable_pmus.sh.
+EnvironmentFile=-/etc/tradingbot/pmus.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u pmus_trader.py --seconds 86400 --db /var/lib/tradingbot/pmus.db $PMUS_FLAG
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+# The Kalshi bot comes first.
+Nice=5
+MemoryMax=400M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

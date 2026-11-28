@@ -5,7 +5,7 @@
 set -euo pipefail
 TARGET=${1:?usage: deploy/status.sh user@host}
 ssh "$TARGET" "set -e
-  echo \"bot: \$(systemctl is-active lagtrader)   tennis: \$(systemctl is-active lagtrader-tennis)   dashboard: \$(systemctl is-active lagtrader-dashboard)   next settle: \$(systemctl show lagtrader-settle.timer -p NextElapseUSecRealtime --value)\"
+  echo \"bot: \$(systemctl is-active lagtrader)   polymarket-us log: \$(systemctl is-active pmus-logger)   dashboard: \$(systemctl is-active lagtrader-dashboard)   next settle: \$(systemctl show lagtrader-settle.timer -p NextElapseUSecRealtime --value)\"
   echo; journalctl -u lagtrader --no-pager -n 8 -o short-iso
   echo; sqlite3 -readonly -header -column /var/lib/tradingbot/lag_trades.db \"
     SELECT run_id, quotes, datetime(start, 'unixepoch') AS first_utc, datetime(last, 'unixepoch') AS last_utc
@@ -26,4 +26,6 @@ ssh "$TARGET" "set -e
            AS open_cost FROM live_orders WHERE fill_count > 0;
     SELECT datetime(created_ts, 'unixepoch') AS utc, ticker, error FROM live_orders WHERE status != 'accepted'
            ORDER BY created_ts DESC LIMIT 5;\" 2>/dev/null || true
+  echo; echo \"POLYMARKET US REAL MONEY: \$( [ -f /etc/tradingbot/pmus.env ] && echo ON || echo off )\$( [ -f /var/lib/tradingbot/PMUS_STOP ] && echo ', PMUS_STOP file present' )\"
+  echo; echo 'POLYMARKET US LOG'; [ -f /var/lib/tradingbot/pmus.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python pmus_trader.py --report --db /var/lib/tradingbot/pmus.db) || echo 'not started'
   echo; df -h /var/lib/tradingbot | tail -1; ls -lh /var/lib/tradingbot/lag_trades.db"

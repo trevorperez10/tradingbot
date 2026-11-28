@@ -105,11 +105,14 @@ def app(monkeypatch, path):
     return AppTest.from_file(str(Path(__file__).parent.parent / "dashboard.py"), default_timeout=60).run()
 
 
+TABS = ["Overview", "Real money", "Lag bot", "Polymarket US", "Archive", "Performance", "Trades", "Kalshi vs books", "Live feed",
+        "Coverage & matcher"]
+
+
 def test_dashboard_renders_all_views(monkeypatch, populated_db):
     at = app(monkeypatch, populated_db)
     assert not at.exception
-    assert [t.label for t in at.tabs] == ["Lag test", "Tennis", "Kalshi vs books", "Performance", "Trades", "Live feed",
-                                          "Coverage & matcher"]
+    assert [t.label for t in at.tabs] == TABS
     labels = {m.label for m in at.metric}
     assert {"Trades", "Realized P&L", "ROI", "Win rate", "Avg latency", "Mean return", "t-stat"} <= labels
     assert {"Kalshi events scanned", "Linked to a sharp line"} <= labels
@@ -232,7 +235,7 @@ def test_lag_tab_shows_board_opportunities_and_fills(monkeypatch, tmp_path):
     lag_db(path)
     at = app(monkeypatch, path)
     assert not at.exception
-    assert at.tabs[0].label == "Lag test"
+    assert at.tabs[2].label == "Lag bot"
     m = {x.label: x.value for x in at.metric}
     assert m["Markets on the board"] == "2" and m["Quotes logged"] == "80"
     assert m["Would-buy stretches"] == "1" and m["Paper fills (since rules)"] == "1"
@@ -261,7 +264,7 @@ def test_lag_tab_shows_real_money_orders(monkeypatch, tmp_path):
     assert not at.exception
     assert any(s.value == "Real money (tiny live stage)" for s in at.subheader)
     m = {x.label: x.value for x in at.metric}
-    assert m["Orders sent"] == "1" and m["Filled"] == "100%" and m["Settled P&L"].startswith("-")
+    assert m["Orders sent"] == "1" and m["Filled"] == "100%" and m["Real P&L"].startswith("-")
 
 def test_lag_tab_pnl_monitor_marks_open_fills(monkeypatch, tmp_path):
     path = str(tmp_path / "lag.db")
@@ -311,7 +314,7 @@ def test_lag_tab_band_inputs_change_what_counts(monkeypatch, tmp_path):
 
 def test_lag_tab_explains_how_to_start_when_no_session_exists(monkeypatch, tmp_path):
     at = app(monkeypatch, str(tmp_path / "plain.db"))
-    assert not at.exception and at.tabs[0].label == "Lag test"
+    assert not at.exception and at.tabs[2].label == "Lag bot"
     assert any("No lag-test sessions found" in i.value for i in at.info)
 
 
@@ -381,7 +384,7 @@ def test_read_only_mode_hides_tools_that_write(monkeypatch, tmp_path):
     assert not at.exception
     labels = {e.label for e in at.sidebar.expander}
     assert "Run simulation" not in labels and "Coverage scan" not in labels
-    assert at.tabs[0].label == "Lag test"
+    assert at.tabs[2].label == "Lag bot"
 
 
 def test_lag_tab_totals_every_session(monkeypatch, tmp_path):
@@ -470,56 +473,174 @@ def test_no_quotes_and_no_heartbeat_warns(monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------
-# Tennis tab
+# Overview, Polymarket US, and what was removed
 # --------------------------------------------------------------------------
 
-def tennis_db(path):
-    """One in-play WTA match for 3 minutes: the favourite (Kalshi 0.70) won. One fill per strategy."""
+def pmus_file(path, now, gaps=3):
+    import pmus_logger
+    with pmus_logger.PmusDB(path) as db:
+        db.set_status(updated_ts=now - 3600, linked=0, live=0, polls=0, errors=0, limited=0, note="")
+        db.set_status(updated_ts=now - 4, linked=2, live=1, polls=900, errors=1, limited=0, note="")
+        for k in range(gaps):
+            db.upsert_match(dict(cid=f"c{k}", slug=f"aec-cs2-{k}", game="cs2", title=f"Alpha{k} vs Beta{k}", name0=f"Alpha{k}", name1=f"Beta{k}",
+                                 side0=0, start_ts=now - 3000 + k))
+            base = now - 400 + k
+            db.add_quotes([(base + dt, base + dt, f"c{k}", 1, .59, .60, .69, .71) for dt in (0, 1.5, 63)])
+            db.add_quotes([(base + dt, base + dt, f"c{k}", 1, .66, .67, .69, .71) for dt in (183, 250, 310)])
+            db.score(f"c{k}", now)
+        db.add_quotes([(now - 2, now - 2, "c0", 1, .66, .67, .69, .71)])
+        db.add_size((now - 60, "c0", "2026-11-25T18:34:42Z", .59, 10, .60, 25, 40, 80))
+        if gaps:
+            db.set_result("c0", 0, now - 30)
+            db.set_result("c1", 1, now - 20)
+        db.rebuild_paper()
+        if gaps:
+            db.quick_start(now - 4000)
+            db.rebuild_quick()
+            db.cut_start(now - 4000)
+            db.rebuild_cut()
+
+
+def test_polymarket_us_tab_shows_progress_board_and_gaps(monkeypatch, tmp_path):
     import time as _time
-    from database import PaperTrade
-    t0 = _time.time() - 180
-    fav, dog = "KXWTAMATCH-26NOV14NOSSVI-SVI", "KXWTAMATCH-26NOV14NOSSVI-NOS"
-    rows = []
-    for k in range(120):
-        for ticker, side, fair, ask in ((fav, "Elina Svitolina", 0.72, 0.70), (dog, "Linda Noskova", 0.28, 0.31)):
-            fee = 0.07 * ask * (1 - ask)
-            rows.append(dict(run_id="ten-1", ts=t0 + 1.5 * k, ticker=ticker, event_id="poly:0xt", in_play=1,
-                             outcome_index=0 if side == "Linda Noskova" else 1, fair_prob=fair, poly_spread=0.01,
-                             kalshi_ask=ask, ask_size=40, kalshi_bid=ask - 0.02, edge=fair / (ask + fee) - 1,
-                             match_title="Linda Noskova vs Elina Svitolina", side=side))
-    when = datetime.fromtimestamp(t0 + 10, timezone.utc)
-    with TradeDB(path) as db:
-        db.insert_lag_quotes(rows)
-        db.upsert_results({fav: "yes", dog: "no"}, t0)
-        for run, src, price, n in (("ten-1", "polymarket", 0.70, 10), ("fav-1", "kalshi_fav", 0.70, 6)):
-            db.insert(PaperTrade(run_id=run, signal_ts=when, fill_ts=when, latency_s=0.7, ticker=fav,
-                                 event_id="poly:0xt", outcome_index=1, outcome_name="Elina Svitolina", sport="tennis",
-                                 sharp_book=src, sharp_source=src, sharp_odds=1 / 0.72, fair_prob=0.72,
-                                 signal_ask=price, fill_price=price, depth_contracts=40, depth_dollars=28.0,
-                                 contracts=n, stake=n * price, fee=0.15, total_cost=n * price + 0.15, edge=0.01,
-                                 size_reason="max_stake"))
-
-
-def test_tennis_tab_shows_both_strategies_and_the_every_ask_tests(monkeypatch, tmp_path):
-    main, ten = str(tmp_path / "lag.db"), str(tmp_path / "lag_tennis.db")
-    lag_db(main)
-    tennis_db(ten)
-    at = app(monkeypatch, main)
+    lag_db(str(tmp_path / "lag.db"))
+    pmus_file(str(tmp_path / "pmus.db"), _time.time())
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
     assert not at.exception
-    assert at.tabs[1].label == "Tennis"
-    strat = next(d.value for d in at.dataframe if "kind" in d.value.columns).set_index("strategy")
-    assert strat.loc["Kalshi favourites (flat $5)", "fills"] == 1
-    assert strat.loc["Polymarket gap (1-4%, fav 65%+)", "fills"] == 1
-    fav_every = strat.loc["Kalshi ask 65%-95% (any gap)"]
-    assert fav_every["fills"] in (3, 4) and fav_every["roi"] > 0     # 3 minutes, one ask per clock minute, it won
-    board = next(d.value for d in at.dataframe if "fav" in d.value.columns)
-    assert set(board["fav"]) == {"Buys (every 5 min)", "—"} and set(board["tour"]) == {"WTA"}
-    fills = next(d.value for d in at.dataframe if "strategy" in d.value.columns and "outcome_name" in d.value.columns)
-    assert set(fills["strategy"]) == {"Kalshi favourites (flat $5)", "Polymarket gap (1-4%, fav 65%+)"}
-    # the esports Lag test tab still reads lag.db, not the tennis DB
     m = {x.label: x.value for x in at.metric}
-    assert m["Quotes logged"] == "80"
+    assert m["Gaps seen"] == "3" and m["Still there 1s+ later"] == "100%" and m["Polymarket US logger"] == "Running"
+    cost = .60 + 0.0695 * .30 * .60 * .40
+    assert m["Value left after 60s"] == f"{.70 / cost - 1:+.1%}"
+    assert any("Logging" in s.value and "2 matches linked" in s.value for s in at.success)
+    assert any("**Collecting.**" in i.value and "3 of 100 matches" in i.value for i in at.info)
+    board = next(d.value for d in at.dataframe if "us_spread" in d.value.columns)
+    assert len(board) == 1 and board["gap"].iloc[0] == pytest.approx(.665 - .70)
+    gaps = next(d.value for d in at.dataframe if "left300" in d.value.columns)
+    assert len(gaps) == 3 and gaps["got"].all() and set(gaps["buy"]) == {"Alpha0", "Alpha1", "Alpha2"}
+    exp = next(d.value for d in at.table if "Where it stands" in d.value.columns)
+    assert exp.loc["Polymarket US gap: does the price last?", "State"] == "Running"
+    assert "3 of 100" in exp.loc["Polymarket US gap: does the price last?", "Where it stands"]
+    assert "on 2 matches" in exp.loc["Polymarket US gap: hold to the end", "Where it stands"]
+    assert m["Paper trades"] == "3" and m["Typical trade"] == "3 contracts"                  # no fresh book reading: 3 contracts each
+    each = .60 + 0.0695 * .30 * .24
+    assert m["Paper P&L (settled)"] == f"-${3 * (2 * each - 1):.2f}"                         # one won, one lost, one still open
+    net = .65 - 0.0695 * .30 * .65 * .35                                                     # bid .66, no size reading: 1c lower
+    assert m["Quick-sell trades"] == "3" and m["Quick-sell P&L"] == f"+${9 * (net - each):.2f}"
+    assert "on 3 matches" in exp.loc["Polymarket US gap: sell after 3 minutes", "Where it stands"]
+    assert any("3 of 100 matches bought" in i.value for i in at.info) and any("3 of 150 matches bought" in i.value for i in at.info)
+    assert m["Cut-losers trades"] == "3" and "0 cut, 2 held to the result, 1 open" in next(x.delta for x in at.metric if x.label == "Cut-losers trades")   # bid .66 > cost: all held
+    assert "closed on 2 matches" in exp.loc["Polymarket US gap: cut losers at 3 min, hold winners", "Where it stands"]   # the third is still open
+    assert m["Open"] == f"${3 * each:.2f}" and any("2 of 300 settled matches" in i.value for i in at.info)
+    assert {Path(o).name for o in at.sidebar.selectbox[0].options} == {"lag.db"}                                    # the logger's file isn't a trade database
 
+
+def test_earlier_matches_are_not_shown(monkeypatch, tmp_path):
+    import time as _time
+
+    import pmus_logger
+    now = _time.time()
+    lag_db(str(tmp_path / "lag.db"))
+    pmus_file(str(tmp_path / "pmus.db"), now)
+    with pmus_logger.PmusDB(str(tmp_path / "pmus.db")) as db:
+        with db.conn:
+            db.conn.execute("UPDATE pmus_meta SET value = ?", (now - 10,))            # both accounts start after these matches
+        db.rebuild_quick()
+        db.rebuild_cut()
+        assert len(db.quick(preview=True)) == 3                                       # still computed, just not shown
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception
+    labels = {x.label for x in at.metric}
+    assert not any("not counted" in l.lower() for l in labels) and "Quick-sell trades" not in labels and "Cut-losers trades" not in labels
+    assert not any("not counted" in x.value.lower() for x in at.markdown)
+    assert sum("No counted trade yet" in c.value for c in at.caption) == 2
+
+
+def test_polymarket_us_tab_without_a_log_or_with_a_stale_one(monkeypatch, tmp_path):
+    import os
+    import time as _time
+    lag_db(str(tmp_path / "lag.db"))
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception and any("No Polymarket US log here" in i.value for i in at.info)
+    pmus_file(str(tmp_path / "pmus.db"), _time.time() - 1800, gaps=0)
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception and any("logger last checked in 30 min ago" in w.value for w in at.warning)
+    assert next(x.value for x in at.metric if x.label == "Polymarket US logger") == "Not reporting"
+
+
+def test_overview_shows_health_real_money_and_room_to_the_stops(monkeypatch, tmp_path):
+    import time as _time
+    path, now = str(tmp_path / "lag.db"), _time.time()
+    lag_db(path)
+    with TradeDB(path) as db:
+        for k, (pnl, ago) in enumerate([(0.50, 3 * 86400), (-2.00, 5), (0.25, 4)]):
+            db.insert_live_order(dict(live_id=f"l{k}", run_id="lag-1", created_ts=now - ago - 60, ticker="KXCS2GAME-X-NAVI", event_id=f"poly:{k}",
+                                      price=0.48, count=5, status="accepted", fill_count=5, avg_fill_price=0.48, fee=0.09, cost=2.5, result="no",
+                                      pnl=pnl, settled_ts=now - ago))
+        db.insert_live_order(dict(live_id="open", run_id="lag-1", created_ts=now - 30, ticker="KXCS2GAME-X-FUR", event_id="poly:9", price=0.5, count=2,
+                                  status="accepted", fill_count=2, avg_fill_price=0.5, fee=0.04, cost=1.04))
+    at = app(monkeypatch, path)
+    assert not at.exception
+    m = {x.label: x for x in at.metric}
+    assert m["Kalshi lag bot"].value == "Running" and m["Real-money orders"].value == "On" and m["Polymarket US logger"].value == "–"
+    assert m["Open now"].value == "$1.04" and m["Left before the final stop"].value == "$0.00"       # settled P&L -1.25 is below the starting balance
+    assert "on 3 matches" in next(x.delta for x in at.metric if x.label == "Real P&L")
+    assert len([d for d in at.table if "Where it stands" in d.value.columns]) == 1
+    day = next(d.value for d in at.dataframe if list(d.value.columns)[:2] == ["day", "orders"])
+    assert day["pnl"].sum() == pytest.approx(-1.25)
+
+
+def test_overview_says_when_real_money_is_paused(monkeypatch, tmp_path):
+    import time as _time
+
+    import executor
+    path, stop = str(tmp_path / "lag.db"), tmp_path / "LIVE_STOP"
+    lag_db(path)
+    with TradeDB(path) as db:
+        db.insert_live_order(dict(live_id="l1", run_id="lag-1", created_ts=_time.time() - 30, ticker="KXCS2GAME-X-NAVI", event_id="poly:1",
+                                  price=0.48, count=5, status="accepted", fill_count=0))
+    stop.touch()
+    real = executor.LiveLimits
+    monkeypatch.setattr(executor, "LiveLimits", lambda **k: real(stop_file=str(stop), **k))
+    at = app(monkeypatch, path)
+    assert not at.exception and next(x.value for x in at.metric if x.label == "Real-money orders") == "Paused (stop file)"
+    assert any("no real orders are sent" in w.value for w in at.warning)
+
+
+def test_tennis_is_gone_and_its_database_is_ignored(monkeypatch, tmp_path):
+    lag_db(str(tmp_path / "lag.db"))
+    with TradeDB(str(tmp_path / "lag_tennis.db")):
+        pass
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception and "Tennis" not in [t.label for t in at.tabs] and {Path(o).name for o in at.sidebar.selectbox[0].options} == {"lag.db"}
+
+
+def test_polymarket_us_tab_shows_the_traders_real_and_shadow_orders(monkeypatch, tmp_path):
+    import time as _time
+
+    import pmus_logger
+    import pmus_trader
+    now = _time.time()
+    lag_db(str(tmp_path / "lag.db"))
+    pmus_file(str(tmp_path / "pmus.db"), now)
+    with pmus_logger.PmusDB(str(tmp_path / "pmus.db")) as db:
+        od = pmus_trader.OrderDB(db.conn)
+        for mode in ("shadow", "live"):
+            od.insert(dict(mode=mode, ts=now - 600, cid="c1", slug="aec-cs2-a-b", game="cs2", status="filled", fill_qty=9, fill_px=0.5,
+                           fee=0.16, cost=4.66, pnl=4.34, settled_ts=now - 60))
+            od.insert(dict(mode=mode, ts=now - 300, cid="c2", slug="aec-cs2-c-d", game="cs2", status="filled", fill_qty=9, fill_px=0.5,
+                           fee=0.16, cost=4.66))
+        od.insert(dict(mode="live", ts=now - 30, cid="c3", slug="aec-cs2-e-f", game="cs2", status="error"))
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception
+    labels = [x.label for x in at.metric]
+    assert labels.count("Settled P&L") >= 2 and "Before the final stop" in labels and "Polymarket US real money" in labels
+    assert any("1 order(s) with no final answer yet" in c.value for c in at.caption)
+    tables = [d.value for d in at.dataframe if "limit_cost" in d.value.columns]
+    assert [set(t["mode"]) for t in tables] == [{"live"}, {"shadow"}] and [len(t) for t in tables] == [3, 2]   # real money first
+    tests = next(t.value for t in at.table if "Verdict" in t.value.columns)
+    assert {"Price test (the fixed rule)", "Hold to the end (paper, verdict of record)", "Shadow trader"} <= set(tests.index)
+    assert "on 2 matches" in tests.loc["Shadow trader", "So far"] or "on 1 matches" in tests.loc["Shadow trader", "So far"]
+    assert not any("Nothing is bought" in c.value for c in at.caption)
 
 def test_quote_window_tops_up_and_trims(tmp_path):
     import dashboard
@@ -535,3 +656,15 @@ def test_quote_window_tops_up_and_trims(tmp_path):
     assert w.get(path, "r", 15)["ts"].tolist() == [20, 30]       # only the new row was read; older ones trimmed
     assert w.get(path, "r", 0)["ts"].tolist() == [0, 10, 20, 30]  # a longer window reloads
 
+def test_dashboard_metrics_for_the_trader():
+    import dashboard as D
+    import pmus_trader as T
+    NOW = 1_795_800_000.0
+    o = pd.DataFrame([dict(mode="live", ts=NOW, cid="c1", status="filled", cost=5.0, fee=0.1, pnl=4.0, settled_ts=NOW, block_reason=None),
+                      dict(mode="live", ts=NOW, cid="c2", status="filled", cost=5.0, fee=0.1, pnl=-5.0, settled_ts=NOW, block_reason=None),
+                      dict(mode="live", ts=NOW, cid="c3", status="unfilled", cost=0.0, fee=0.0, pnl=None, settled_ts=None, block_reason=None),
+                      dict(mode="live", ts=NOW, cid="c3", status="blocked", cost=None, fee=None, pnl=None, settled_ts=None, block_reason="match cap")])
+    m = D.pmus_trader_metrics(o, "live", now=NOW + 60)
+    assert m["orders"] == 3 and m["filled"] == 2 and m["total"] == -1.0 and m["roi"] == pytest.approx(-0.1)
+    assert m["to_stop"] == pytest.approx(T.PmusLimits().max_total_loss - 1.0) and m["blocked"] == {"match cap": 1}
+    assert D.pmus_trader_metrics(o, "shadow") is None
