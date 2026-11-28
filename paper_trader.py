@@ -314,7 +314,7 @@ class PaperTrader:
         s = self.summary
         s.fills += 1
         s.contracts += fill.contracts
-        s.cost = round(s.cost + fill.total_cost, 2)
+        s.cost = round(s.cost + fill.total_cost, 4)
         return trade.trade_id
 
 

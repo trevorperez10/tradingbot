@@ -78,7 +78,7 @@ def simulate_ioc(asks: tuple[BookLevel, ...] | list[BookLevel], limit_price: flo
         filled += n
         stake += n * lvl.price
         fee += engine.kalshi_taker_fee(lvl.price, n, fee_rate)
-    return filled, round(stake, 6), round(fee, 2)
+    return filled, round(stake, 6), round(fee, 4)
 
 
 class ShadowExecutor:
@@ -154,7 +154,7 @@ class ShadowExecutor:
         n, stake, fee = simulate_ioc(book_after.yes_asks, limit_price, order.contracts)
         self.last_order[m.ticker] = now
         if n:
-            cost = round(stake + fee, 2)
+            cost = round(stake + fee, 4)
             row.update(filled_count=n, avg_price=stake / n, fee=fee, cost=cost)
             self.open_by_ticker[m.ticker] = self.open_by_ticker.get(m.ticker, 0.0) + cost
             self.open_by_match[m.event_id] = self.open_by_match.get(m.event_id, 0.0) + cost

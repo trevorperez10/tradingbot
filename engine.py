@@ -17,10 +17,12 @@ import math
 from dataclasses import dataclass
 from typing import Sequence
 
-# Kalshi general taker fee: ceil(0.07 * C * P * (1 - P)) rounded up to the cent.
-# Verify against Kalshi's current fee schedule before trusting live numbers;
-# some series use a different multiplier.
+# Kalshi general taker fee: 0.07 * C * P * (1 - P) per fill, rounded up to $0.0001 (direct-member balances keep 4
+# decimals). Checked Nov 28 2026 against 1,155 real taker fills: every one within $0.0001 of the unrounded formula,
+# 1,080 exactly the $0.0001 round-up; only 10 matched the cent round-up this used before ($45.24 modelled vs $40.03
+# charged). Some series use a different multiplier.
 KALSHI_TAKER_FEE_RATE = 0.07
+FEE_TICK = 0.0001
 MIN_PRICE_CENTS = 1
 MAX_PRICE_CENTS = 99
 _EPS = 1e-9
@@ -75,15 +77,15 @@ def devig_american(american_odds: Sequence[float]) -> list[float]:
 # --------------------------------------------------------------------------
 
 def kalshi_taker_fee(price: float, contracts: int, rate: float = KALSHI_TAKER_FEE_RATE) -> float:
-    """Total taker fee in dollars for one fill, rounded up to the next cent."""
+    """Total taker fee in dollars for one fill, rounded up to the next $0.0001 (FEE_TICK)."""
     _check_price(price)
     if contracts < 0:
         raise ValueError(f"contracts must be >= 0, got {contracts}")
     if contracts == 0 or rate == 0:
         return 0.0
-    # round() first so float noise (175.00000000000003) doesn't ceil an extra cent
-    cents = round(rate * contracts * price * (1.0 - price) * 100.0, 6)
-    return math.ceil(cents) / 100.0
+    # round() first so float noise (17500.000000000003) doesn't ceil an extra tick
+    ticks = round(rate * contracts * price * (1.0 - price) / FEE_TICK, 6)
+    return round(math.ceil(ticks) * FEE_TICK, 4)
 
 
 def fee_per_contract(price: float, rate: float = KALSHI_TAKER_FEE_RATE) -> float:
@@ -232,15 +234,15 @@ def size_order(
     total = stake + fee
     realized = edge(fair_prob, total / contracts)
     if realized < config.min_edge - _EPS:
-        # Per-fill fee rounding (worst on tiny orders) ate the edge.
+        # Per-fill fee rounding ate the edge (rare since fees round to $0.0001, not the cent).
         return _no_trade("fee_rounding", full_kelly)
 
     return SizingResult(
         contracts=contracts,
         fills=tuple(fills),
-        stake=round(stake, 2),
-        fee=round(fee, 2),
-        total_cost=round(total, 2),
+        stake=round(stake, 4),
+        fee=round(fee, 4),
+        total_cost=round(total, 4),
         avg_price=stake / contracts,
         edge=realized,
         full_kelly=full_kelly,

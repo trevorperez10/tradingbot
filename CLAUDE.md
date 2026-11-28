@@ -444,7 +444,7 @@ Same-match hedging / arbitrage (Nov 12 2026, server `lag_quotes`, 2.3 days, 140 
 tick):
 - **Kalshi only, both teams at once:** YES(A) + YES(B) asks sum under $1 often (16,687 ticks on 97 matches, as low as
   $0.96). After taker fees only 39 ticks on 11 matches stay under $1, at 0.03-1.5c a pair on 1-37 contracts, and
-  Kalshi's per-order round-up to the cent removes even that. Not tradeable.
+  rounding (then modelled to the cent; real fees round to $0.0001) removes most of that. Not tradeable.
 - **Cross-venue (team A on Kalshi + team B on Polymarket):** Polymarket esports markets now carry taker fees
   (`feeType` `sports_fees_v2`, `feeSchedule` rate 0.03, `takerOnly`; the exact formula isn't in the market data, so
   it was bounded at 0.03 × min(p, 1 - p)). With Kalshi rounding and gaps that lasted 2+ ticks, the trade taken on the
@@ -922,7 +922,9 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
   No sizing scheme beat quarter Kelly beyond noise.
 - **Fees:** Kalshi's own fill records (650 real orders) charge the unrounded 0.07 x C x P x (1-P), not a cent round-up:
   $12.59 paid vs $15.25 under `kalshi_taker_fee`. Paper and shadow are understated ~0.16% of cost and 211 shadow
-  signals were blocked as `fee_rounding`. Not fixed: the frozen forward test uses the same fee math.
+  signals were blocked as `fee_rounding`. **Fixed Nov 28 2026** after the forward test's verdict (which used the old cent
+  round-up): paper, shadow, replay and sizing now round fees up to $0.0001. Rows logged before then keep their old fees;
+  compare results across that date with this in mind (about +0.16% of cost from the fix).
 - **Wait-and-recheck filter on 90 days** (`research/lag_filter90.py`, rule and pass criteria fixed before running;
   Polymarket held 3s, and Kalshi's price for that side not 1c+ lower than 30s earlier). It **passed its own rule**:
   kept +10.3% (t 3.6, halves +13.2 / +6.1) vs dropped +3.0% by dollars. At our size (the first $20 of each match, in
@@ -992,13 +994,13 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
   `match_title` / `side` were logged show ticker parts instead of names.
 - First live check (Nov 9 2026, 3 min): 11 of 30 Polymarket matches linked, 1,910 quotes, no feed errors. Kalshi sat
   about 1c above the Polymarket mid; 2% of quotes were in the 0-4% band. Quarter-Kelly on a 1-4% edge sizes $0.30-3
-  a trade, so Kalshi's per-order fee rounding matters (it's in each fill's edge).
+  a trade. Fee rounding mattered when it was modelled per cent; since Nov 28 2026 it's $0.0001 and negligible.
 
 ## Math conventions (engine.py)
 
 - Prices are dollars on a $0.01 grid in [0.01, 0.99], with a $1.00 payout. Kalshi cents are divided by 100 at the client boundary.
 - **Devig**: `fair_i = (1/d_i) / sum(1/d_j)`.
-- **Fee**: `ceil(0.07 * C * P * (1-P))` to the cent, per fill. Sizing uses the unrounded per-contract fee. Then the final order is re-checked with rounded fees (`reason="fee_rounding"`).
+- **Fee**: `0.07 * C * P * (1-P)` per fill, rounded **up to $0.0001** (`engine.FEE_TICK`). Until Nov 28 2026 it was rounded up to the cent, which Kalshi doesn't do (1,155 real fills: all within $0.0001 of the unrounded formula; $40.03 charged vs $45.24 under the cent round-up). Sizing uses the unrounded per-contract fee, then the final order is re-checked with rounded fees (`reason="fee_rounding"`, now rare).
 - **Edge** = `fair / (price + fee_per_contract) - 1`, i.e. EV per dollar. `min_edge=0.04` means +4% EV after fees.
 - **Kelly**: `f* = (q - c) / (1 - c)`, scaled by `kelly_multiplier=0.25`. It sizes the whole position in a market, not each order: `size_order(..., existing_cost=)` nets off what is already open there.
 - **Sizing** (`size_order`): walk asks from cheapest up. Skip levels priced above the `min_edge` limit. Cap cumulative spend at quarter Kelly *at each level's cost*, then at `min(max_stake, bankroll)` including rounded fees. `SizingResult.reason` names the binding limit.
