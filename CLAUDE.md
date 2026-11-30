@@ -702,6 +702,9 @@ still there 1-2 seconds later, and is it worth anything a minute after that? Rea
   days. PASS needs mean >= +1%, t >= 3, both halves positive. A PASS only earns a paper test on match results: on Kalshi a filter
   passed this kind of price measure and then showed nothing in results.
 - First look: about 10 contracts at the best ask (median of 52 readings, quartiles 3 / 38), so capacity is tiny even if it passes.
+- **Verdict at look 1 (Nov 30 2026 19:16 UTC): PASS.** Value left 60s after a fill +6.94% +/- 1.04% (t 6.71) on 1,807
+  buys, 177 matches, halves +7.5% / +6.3%. By the fixed rule this shows the gaps last and keep value a minute on; it is
+  not evidence that holding them to the result pays. That is the paper account's verdict (first look at 300 matches).
 - **Paper account** (`pmus_paper.py`, set up Nov 25 2026 at the user's request so results don't wait for the price rule; the frozen
   `pmus_score.py` is unchanged). $1,000, every filled gap since the logger started, contracts on offer at that price (max 25, 3 if unknown, 0 if the
   book says the price was gone), $50 open a match, held to the result, rebated fee (unrebated tracked). The logger reads a match's book
@@ -819,11 +822,11 @@ money on Polymarket US needs the user's own decision** (and their KYC'd account 
   - The server moved to Ashburn on Nov 28 2026 so orders come from a US IP (Polymarket US geolocates requests).
   - Not built: a tax ledger for Polymarket US (their statements are the record for now).
   - **Limits decided Nov 28 2026 (user):** the `PmusLimits` defaults are the first live stage's caps: $5 an order (at the
-    un-rebated fee), $20 open a match, $100 open in total, $20 settled loss a UTC day, $25 settled loss in total (then it
+    un-rebated fee; quarter Kelly below it since the evening of Nov 28), $20 open a match, $100 open in total, $20 settled loss a UTC day, $25 settled loss in total (then it
     stops for good), 200 orders a day, 3 failed sends halt, quotes older than 3s never sent. Raising any of them, or
     switching real money on, needs the user's explicit decision; the key is installed only by the user.
 - **Decision rules for the Polymarket US live stage, fixed Nov 28 2026 before any real order (don't change after looking):**
-  1. Automatic stops: $25 settled total loss (for good), $20 settled loss a UTC day, and **Jan 1 2027 00:00 UTC**
+  1. Automatic stops: $25 settled total loss (for good; **$150 from the stage-2 restart, user's decision Nov 28**), $20 settled loss a UTC day, and **Jan 1 2027 00:00 UTC**
      (`PmusLimits.rebate_until`): the signal and limit price assume the 70% rebate, so real orders stop when it ends.
      Going past it needs a confirmed extension and the user's new decision. Shadow keeps running either way.
   2. Measure: settled P&L with the commission actually charged (the weekly rebate is not counted, which is
@@ -840,6 +843,58 @@ money on Polymarket US needs the user's own decision** (and their KYC'd account 
   reconcile was clean. The account also holds the user's own non-esports positions: `pmus_reconcile` compares only
   `PMUS_BOT_PREFIXES` markets (aec-cs2/dota2/lol/valorant) and markets the bot traded, and lists the rest as
   `other_positions`.
+- **First real session (Nov 28 2026 19:25-21:03 UTC): stopped by the total-loss stop.** 21 fills on 6 matches, $68 bought;
+  4 settled: PRE vs HAVU +$6.48, MIR vs PL -$15.99, maybe vs LT -$15.86, EP vs GX -$17.00 (3 of 4 near coin flips lost;
+  P ~ 31%). The stop then counted **settled** P&L only: it tripped at -$25.37 (21:03) while ~$45 was still open, so the
+  settled loss reached -$42.37 with $11.75 more open. Each losing match had filled to ~$16 by buying again every 5 min
+  as the price fell (Lunacy 60, 59, 53, 47, 33c), each buy still ~3c under global. Shadow had hit its own daily stop
+  earlier and skipped many of those buys, so it isn't a clean comparison for the day.
+- **Fix (Nov 28 2026, user's OK): open positions count against the total-loss stop.** A new order needs settled P&L minus
+  everything open (at cost) minus the order itself to stay above -$25 (`total loss room`); a settled loss of $25 still
+  stops for good. The dashboard shows "Room to the final stop" on that basis. Real money stays halted (settled -$42.37);
+  restarting is the user's decision, and with a $25 stop the $20 match cap allows barely one losing match.
+- **Quarter-Kelly sizing (Nov 28 2026, user's decision):** the trader had copied the paper account's fixed size ($5 an
+  order until the $20 cap), which put ~$9-16 on near coin flips and kept buying a falling team. Now `PmusLimits.kelly`
+  0.25: f* = (fair - cost) / (1 - cost) at the limit price and rebated fee, times equity (`bankroll` $118.11 + that
+  mode's settled P&L), minus what the match already holds; `order_usd` $5 is still a per-order cap, `kelly=0` restores
+  flat sizing. Blocked signals show `kelly`. Replay of 3 days of logged gaps, one team per match, $118
+  (scratch script, descriptive, chosen after the data): flat $5/$20 swung +/-$11.43 a match, drew down $112 and hit a
+  -$25 stop in 95% of reorderings; quarter Kelly $3.34 a match, +/-$3.08, drawdown $26, 11%; ROIs all ~+4% +/- 9
+  (indistinguishable). It favours higher-priced sides (avg 56.5c vs 47.7c), as the Kalshi bot's Kelly does.
+  History version (`research/pmus_kelly_backtest.py`, descriptive; 2,017 matches Sep 6 - Nov 7, full fills assumed,
+  one team per match, $5/$20 caps, from $118): quarter Kelly +6.2% (t 2.6) at 60s, +10.5% (t 4.3) at 70s; flat $5
+  +7.2% at 60s but went broke within 28 matches at 70s. Once equity grows the caps bind and sizes converge to flat;
+  every version drew down $190-330 and passed -$25 within 10-30 matches.
+- **Stage 1 final: -$50.91 settled** (MIR vs PL, maybe vs LT, EP vs GX and aimclub vs TSA lost; PRE vs HAVU won).
+- **Stage 2, from 2026-11-28 21:55 UTC (user's decision): $5 a match, a fresh $150 stop, Kelly on the real balance.**
+  `PmusLimits.stage_start` = 1795902900: the total-loss stop (and shadow's Kelly equity) count only orders sent from
+  then, so stage 1's -$50.91 doesn't use up the $150. `max_match_usd` 5, `max_total_loss` 150 (settled P&L since the
+  stage start minus everything open at cost; a settled -$150 stops for good). Live Kelly equity = the account's
+  `currentBalance` (read every 5 min) + the bot's open positions at cost; $67.20 (the account at the restart) until the
+  first read. Order cap $5, open cap $100, daily stop $20 and the Dec 31 rebate cutoff are unchanged. With ~$3 Kelly bets
+  and $5 match caps, the estimated chance of reaching -$150 is a few percent at a 3% edge, near 0 at 6%; at a +6% edge
+  the expected result by Dec 31 is roughly +$100-200 before the partial-fill shortfall. Rule 3 (real vs shadow at 50
+  matches) and rules 4-6 still apply.
+- **Sizing study (Nov 30 2026, `research/pmus_sizing_study.py`, rule fixed in its docstring before running; hash
+  8f0fcf2c).** Why the frozen paper account swung -$189 in one night (28 matches, five of them -$172): it puts ~4% of
+  equity on a match (up to 25 contracts a gap until $50), about 4x what the edge supports. On 2,017 history matches:
+  - Bigger apparent gaps don't earn more: 4-6% gaps +0.8%, 6-8% +1.1%, 8-12% +2.9%, 12-20% +0.6%, only 20%+ +12.6%
+    (t 2.4, rare); corr(apparent edge, outcome) 0.04. Kelly on the apparent gap mis-sizes (lambda = realized/apparent
+    0.64 on train, and not monotone).
+  - **The edge is in the first gap of each match: +6.5% (t 3.4)**; later gaps +1-3% (t < 1.4).
+  - Chosen on train by the fixed rule (best median log growth with P(drawdown > 20%) <= 10%): **1% of equity on the
+    first gap of each match, nothing after.** Test: ROI +7.1% (t 2.04), max drawdown 16.4%, P(DD > 20%) 20%. Paper
+    sizing: test drawdown 67% (P 100%); the live quarter-Kelly rule at a 5% match cap: 56%. Full fills assumed.
+  - **Live and shadow switched to it on Nov 30 2026 18:45 UTC (user's decision):** `PmusLimits.sizing = "first"`,
+    `first_frac` 0.01 of equity (live: cash balance + open at cost; shadow: bankroll + its P&L since the stage start) on
+    the first gap of a match that gets a fill; later gaps in that match are held back as "first gap only". An unfilled
+    first attempt leaves the match open. `$5` order and match caps, the $150 stop since Nov 28 21:55 and the Dec 31
+    cutoff are unchanged; `sizing="kelly"` / `"flat"` restore the earlier rules. No live-mirror paper account was added
+    (shadow sizes like live: since 18:48 UTC it uses the live equity whenever real money is on; before that it used
+    `bankroll` and sized ~3x smaller). The first real order filled 0.1 of 3 contracts, so since Nov 30 19:08 UTC (user's decision) a partly filled
+    match is topped up to the 1% target on later gaps (held back as "at 1% target" once there). History: later gaps
+    +1.2-3.3% each (t 0.7-1.4), positive but weaker than the first; topping up after partial fills was never backtested. Projection at ~$164 and ~30 matches a day: about +$100-135 by Dec 31 if the edge
+    is +7% (+/-$47 1 SD), +$45 at +3%, about -$4 at 0.
 
 ## Lag replay (lag_replay.py)
 

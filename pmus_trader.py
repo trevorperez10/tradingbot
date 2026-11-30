@@ -57,13 +57,33 @@ OPEN = ("filled",)          # rows holding a position until settled
 
 @dataclass(frozen=True)
 class PmusLimits:
-    """Caps for a tiny real-money stage, applied to shadow too, so shadow shows what live would do. Kept as the first live
-    stage's limits by the user's decision on Nov 28 2026; raising any of them needs another explicit decision."""
-    order_usd: float = 5.0             # per order, at the un-rebated fee
-    max_match_usd: float = 20.0        # open on one match, both teams
+    """Caps for the real-money stage, applied to shadow too, so shadow shows what live would do. Set by the user's
+    decisions on Nov 28 2026 (stage 2 from 21:55 UTC: $5 a match, a fresh $150 stop, sizing on the real balance) and
+    Nov 30 2026 (sizing "first": 1% of equity on the first gap of each match); raising any of them needs another
+    explicit decision."""
+    # Sizing (`sizing`):
+    #   "first" (since Nov 30 2026, user's decision, from research/pmus_sizing_study.py): `first_frac` of equity per match,
+    #           bought at the first gap; if the book fills only part of it, later gaps in the match top up to the target
+    #           (user's decision, from Nov 30 19:08 UTC; the study assumed full fills). The edge sits in the first gap (+6.5%, t 3.4 on
+    #           history; later gaps +1-3%), and bigger apparent gaps don't earn more, so Kelly on the gap mis-sizes.
+    #   "kelly" (Nov 28-30): quarter Kelly on the apparent edge, whole match position.   "flat": `order_usd` an order.
+    sizing: str = "first"
+    first_frac: float = 0.01
+    order_usd: float = 5.0             # per order, at the un-rebated fee (a cap on top of any sizing)
+    # Quarter Kelly on the whole position in a match (Nov 28 2026, user's decision, after flat $5 orders lost $42 in the
+    # first real session): f* = (fair - cost) / (1 - cost) at the limit price with the rebated fee, times `kelly`, times
+    # equity, minus what this side of the match already holds. 0 = flat order_usd. Live equity is the account's actual
+    # cash balance (read from Polymarket US every few minutes) plus the bot's open positions at cost; shadow uses
+    # `bankroll` plus its own settled P&L since `stage_start`.
+    kelly: float = 0.25
+    bankroll: float = 67.20            # the account at the stage-2 restart: $63.99 cash + $3.21 open (shadow, and live fallback)
+    stage_start: float = 1795902900.0  # 2026-11-28 21:55 UTC: the loss stop counts orders sent from here (stage 1 lost $50.91)
+    max_match_usd: float = 5.0         # open on one match, both teams ($20 in stage 1)
     max_open_usd: float = 100.0        # everything not yet settled (+ orders whose fate is unknown, for 24h)
     max_daily_loss: float = 20.0       # settled P&L since 00:00 UTC
-    max_total_loss: float = 25.0       # settled P&L since the stage began: at or below -this, stop for good
+    max_total_loss: float = 150.0      # settled P&L of orders sent since stage_start at or below -this stops for good; new
+                                       # orders also need that P&L minus everything open (at cost) to stay above -this
+                                       # ($25 in stage 1, counted from the first real order)
     max_orders_per_day: int = 200
     max_consecutive_errors: int = 3
     max_quote_age_s: float = 3.0       # the poll behind the signal must be this fresh when the order goes
@@ -135,9 +155,10 @@ class OrderDB:
                 held[cid] = us
         return tot, by, held
 
-    def pnl(self, mode: str, since: float = 0.0) -> tuple[float, int]:
-        r = self.conn.execute("SELECT COALESCE(SUM(pnl), 0), COUNT(*) FROM pmus_orders WHERE mode = ? AND settled_ts IS NOT NULL AND settled_ts >= ?",
-                              (mode, since)).fetchone()
+    def pnl(self, mode: str, since: float = 0.0, sent_since: float = 0.0) -> tuple[float, int]:
+        """Settled P&L (and count) of orders settled at or after `since` and sent at or after `sent_since`."""
+        r = self.conn.execute("SELECT COALESCE(SUM(pnl), 0), COUNT(*) FROM pmus_orders WHERE mode = ? AND settled_ts IS NOT NULL "
+                              "AND settled_ts >= ? AND ts >= ?", (mode, since, sent_since)).fetchone()
         return float(r[0]), int(r[1])
 
     def sent_since(self, mode: str, since: float) -> int:
@@ -167,6 +188,7 @@ class PmusTraderHook:
         self.paused: dict[str, float] = {}
         self.settle_every_s, self._settled = settle_every_s, -1e18
         self.resolve_every_s, self._resolved = 30.0, -1e18
+        self.balance_every_s, self._balance_ts, self.balance = 300.0, -1e18, None   # live Kelly equity: cash on the exchange
         self.modes = ("shadow", "live") if trader is not None else ("shadow",)
 
     # -- the hook --------------------------------------------------------------------------------
@@ -186,6 +208,9 @@ class PmusTraderHook:
         if self.trader is not None and now - self._resolved >= self.resolve_every_s:
             self._resolved = now
             self.resolve_pending()
+        if self.trader is not None and now - self._balance_ts >= self.balance_every_s:
+            self._balance_ts = now
+            self.refresh_balance()
         if now - self._settled >= self.settle_every_s:
             self._settled = now
             self.settle()
@@ -200,8 +225,9 @@ class PmusTraderHook:
             if now - last < self.limits.cooldown_s or n >= self.limits.max_per_side:
                 continue                                      # not an attempt (the rule's own cooldown), not logged
             reason = None if lc is not None else "no_limit"
-            qty = int(self.limits.order_usd // (lc + fee(lc))) if lc else 0
-            reason = reason or (None if qty >= 1 else "size") or self._blocked(mode, now, ts, cid, us_side, qty * (lc + fee(lc)))
+            qty = self._size(mode, now, cid, fair, lc) if lc else 0
+            reason = reason or (None if qty >= 1 else self._why_zero(mode, now, cid)) or \
+                self._blocked(mode, now, ts, cid, us_side, qty * (lc + fee(lc)))
             body, yes_px = order_body(slug, us_side, lc, qty) if lc else ({}, None)
             row = {**base, "mode": mode, "yes_px": yes_px, "qty": qty, "request": body}
             if reason:
@@ -211,6 +237,49 @@ class PmusTraderHook:
                 self.pending.append((oid, ts, lc))
             else:
                 self._send(row, body)
+
+    def refresh_balance(self) -> None:
+        """Cash on the account, for live Kelly sizing. A failed read keeps the last value."""
+        try:
+            b = float(self.trader.balance().get("currentBalance"))
+            self.balance = b
+        except Exception as exc:
+            log.warning("Polymarket US balance read failed: %s", exc)
+
+    def equity(self, mode: str, now: float) -> float:
+        """With real money on (a balance has been read): the account's cash plus the bot's live open positions at cost,
+        for live and shadow alike. Otherwise (shadow only, or before the first read): `bankroll` plus that mode's settled
+        P&L of orders sent since `stage_start`."""
+        if self.balance is not None:
+            # Live, and shadow too while live is on: shadow is the yardstick for real money, so it sizes from the same
+            # equity (until Nov 30 2026 18:48 UTC shadow used `bankroll` and sized ~3x smaller than live).
+            return self.balance + self.orders.open_cost("live", now)[0]
+        return self.limits.bankroll + self.orders.pnl(mode, sent_since=self.limits.stage_start)[0]
+
+    def _size(self, mode: str, now: float, cid: str, fair: float, lc: float) -> int:
+        """Whole contracts for this order by `PmusLimits.sizing` (first gap / quarter Kelly / flat), never more than
+        `order_usd`. Cost per contract at the un-rebated fee, as charged."""
+        each = lc + fee(lc)
+        usd = self.limits.order_usd
+        if self.limits.sizing == "first":
+            held = self.orders.open_cost(mode, now)[1].get(cid, 0.0)
+            usd = min(usd, self.limits.first_frac * self.equity(mode, now) - held)   # top up a partial fill to the target
+        elif self.limits.sizing == "kelly":
+            c = S.cost_of(lc)                                   # rebated: what a contract really costs over the week
+            fstar = max((fair - c) / (1 - c), 0.0)
+            equity = self.equity(mode, now)
+            held = self.orders.open_cost(mode, now)[1].get(cid, 0.0)
+            usd = min(usd, self.limits.kelly * fstar * equity - held)
+        return int(max(usd, 0.0) // each)
+
+    def _has_position(self, mode: str, now: float, cid: str) -> bool:
+        """This match already holds something (filled, or an order whose fill is pending / unknown)."""
+        return self.orders.open_cost(mode, now)[1].get(cid, 0.0) > 0
+
+    def _why_zero(self, mode: str, now: float, cid: str) -> str:
+        if self.limits.sizing == "first":
+            return "at 1% target" if self._has_position(mode, now, cid) else "size"
+        return "kelly" if self.limits.sizing == "kelly" else "size"
 
     def _blocked(self, mode: str, now: float, ts: float, cid: str, us_side: int, worst: float) -> str | None:
         L_ = self.limits
@@ -225,10 +294,10 @@ class PmusTraderHook:
                 return "rebate ended"
         if now - ts > L_.max_quote_age_s:
             return f"quote {now - ts:.1f}s old"
-        total, n = self.orders.pnl(mode)
+        total, n = self.orders.pnl(mode, sent_since=L_.stage_start)
         if n and total <= -L_.max_total_loss:
             if mode == "live":
-                self.halted = f"settled P&L ${total:+.2f} reached -${L_.max_total_loss:.0f}"
+                self.halted = f"settled P&L ${total:+.2f} since the stage start reached -${L_.max_total_loss:.0f}"
             return f"total loss ${-total:.2f}"
         day0 = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         if self.orders.pnl(mode, day0)[0] <= -L_.max_daily_loss:
@@ -240,6 +309,11 @@ class PmusTraderHook:
             return "holds_other_side"
         if by.get(cid, 0.0) + worst > L_.max_match_usd:
             return "match cap"
+        # The total-loss stop counts what is still open as if it were lost: settled P&L - open cost - this order must
+        # stay above -max_total_loss. Until Nov 28 2026 it counted settled P&L only, and the first real session lost
+        # $42 against a $25 stop because $68 was open across six matches when the stop tripped.
+        if total - open_usd - worst < -L_.max_total_loss - 1e-9:
+            return "total loss room"
         if open_usd + worst > L_.max_open_usd:
             return "open cap"
         return None
@@ -354,6 +428,12 @@ def market_settlement(session: requests.Session, slug: str) -> float | None:
         return None
 
 
+def sizing_label(lim: "PmusLimits" = None) -> str:
+    lim = lim or PmusLimits()
+    return {"first": f"{lim.first_frac:.0%} of equity per match, bought at its first gap (topped up if partly filled)",
+            "kelly": f"quarter Kelly on the match position", "flat": f"${lim.order_usd:.0f} an order"}.get(lim.sizing, lim.sizing)
+
+
 def roi_by_match(o: pd.DataFrame) -> dict:
     """Pooled ROI of settled fills, error clustered by match (never one vote per match)."""
     s = o[(o["status"] == "filled") & o["settled_ts"].notna()]
@@ -364,8 +444,10 @@ def roi_by_match(o: pd.DataFrame) -> dict:
     return {"matches": n, "roi": roi, "se": se, "fill_rate": float((o["status"] == "filled").sum() / max((o["status"] != "blocked").sum(), 1))}
 
 
-def live_vs_shadow(o: pd.DataFrame) -> str | None:
-    """The fixed stop rule's comparison (CLAUDE.md): real vs shadow since the first real order, same measure."""
+def live_vs_shadow(o: pd.DataFrame, since: float = 0.0) -> str | None:
+    """The fixed stop rule's comparison (CLAUDE.md): real vs shadow since the first real order (at or after `since`; the
+    report and dashboard pass the current stage's start), same measure."""
+    o = o[o["ts"] >= since]
     live = o[o["mode"] == "live"]
     if live.empty or not (live["status"] != "blocked").any():
         return None
@@ -395,7 +477,13 @@ def report(db: L.PmusDB) -> str:
     if o.empty:
         return "Polymarket US trader: no orders yet."
     out = []
+    t0 = PmusLimits().stage_start
+    stage = f"since {datetime.fromtimestamp(t0, timezone.utc):%b %d %H:%M} UTC"
+    old_live = o[(o["mode"] == "live") & (o["ts"] < t0)]
+    o = o[(o["mode"] != "live") | (o["ts"] >= t0)]                     # real money: the current stage only
     for mode, g in o.groupby("mode"):
+        if mode == "live":
+            mode = f"live ({stage}: {sizing_label()} since Nov 30 18:45 UTC, ${PmusLimits().max_match_usd:.0f} a match, ${PmusLimits().max_total_loss:.0f} stop)"
         f, s = g[g.status == "filled"], g[g.settled_ts.notna()]
         blocked = g[g.status == "blocked"].block_reason.value_counts().head(4).to_dict()
         att = g[g.status != "blocked"]
@@ -403,8 +491,12 @@ def report(db: L.PmusDB) -> str:
                    f"{len(s)} settled P&L ${s.pnl.sum():+,.2f}" + (f" (ROI {s.pnl.sum() / s.cost.sum():+.1%})" if s.cost.sum() else "")
                    + f", open ${f[f.settled_ts.isna()].cost.sum():,.2f}; blocked {blocked}"
                    + (f"; fees paid ${f.fee.sum():,.2f}, 70% (${0.7 * f.fee.sum():,.2f}) comes back as the weekly rebate through Dec 31"
-                      if mode == "live" and len(f) else ""))
-    cmp = live_vs_shadow(o)
+                      if mode.startswith("live") and len(f) else ""))
+    if len(old_live):
+        f1 = old_live[old_live.status == "filled"]
+        out.append(f"live before that (stage 1, flat $5 orders, $20 a match): {len(f1)} fills, ${f1.cost.sum():,.2f} bought, "
+                   f"settled P&L ${f1.pnl.sum():+,.2f}")
+    cmp = live_vs_shadow(o, t0)
     if cmp:
         out.append(cmp)
     return "Polymarket US trader:\n  " + "\n  ".join(out)

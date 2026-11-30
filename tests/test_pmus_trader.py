@@ -12,6 +12,8 @@ import pmus_logger as L
 import pmus_trader as T
 
 NOW = 1_795_800_000.0
+# The tests below were written for the first stage's flat sizing and caps; the current defaults are tested separately.
+STAGE1 = dict(sizing="flat", max_match_usd=20.0, max_total_loss=25.0, stage_start=0.0)
 
 
 def secret():
@@ -109,7 +111,7 @@ class Clock:
 def hook(tmp_path):
     with L.PmusDB(":memory:") as db:
         c = Clock()
-        h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP")), wall=c, settle_every_s=1e9)
+        h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP"), **STAGE1), wall=c, settle_every_s=1e9)
         yield h, db, c
 
 
@@ -179,7 +181,7 @@ class FakeTrader:
 def live_hook(tmp_path, answers, **limits):
     db = L.PmusDB(":memory:")
     c = Clock()
-    h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP"), **limits), trader=FakeTrader(answers), wall=c, settle_every_s=1e9)
+    h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP"), **{**STAGE1, **limits}), trader=FakeTrader(answers), wall=c, settle_every_s=1e9)
     return h, c
 
 
@@ -268,7 +270,7 @@ def test_a_pending_live_order_is_resolved_from_the_exchange(tmp_path):
     db = L.PmusDB(":memory:")
     c = Clock()
     tr = LookupTrader([(200, {"id": "o7", "pending": True})], {})
-    h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP")), trader=tr, wall=c, settle_every_s=1e9)
+    h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP"), **STAGE1), trader=tr, wall=c, settle_every_s=1e9)
     poll(h, c, 0)
     assert h.orders.frame("live").status[0] == "pending"
     tr.orders["o7"] = {"state": "ORDER_STATE_NEW"}
@@ -322,3 +324,105 @@ def test_live_vs_shadow_flags_the_stop_rule():
     assert T.live_vs_shadow(pd.DataFrame([r for r in rows if r["mode"] == "shadow"])) is None
     few = pd.DataFrame([r for r in rows if r["cid"] in {f"c{k}" for k in range(10)}])
     assert "STOP RULE" not in T.live_vs_shadow(few)                          # under 50 real matches: no call yet
+
+
+def test_open_positions_count_against_the_total_loss_stop(tmp_path):
+    fill = lambda q: {"id": "o", "executions": [{"type": "EXECUTION_TYPE_FILL", "lastShares": str(q), "lastPx": {"value": "0.50"},
+                                                  "commissionNotionalCollected": {"value": "0.00"}}]}
+    h, c = live_hook(tmp_path, [(200, fill(9))] * 10, max_total_loss=12.0, max_match_usd=100.0)
+    LINKS["slug-b"] = {"cid": "c2", "side0": 0, "game": "cs2", "start_ts": 0.0, "tokens": ("x", "y")}
+    LINKS["slug-c"] = {"cid": "c3", "side0": 0, "game": "cs2", "start_ts": 0.0, "tokens": ("p", "q")}
+    try:
+        poll(h, c, 0)                       # $4.50 open: room 12 - 4.5
+        poll(h, c, 1, cid="c2")             # $9.00 open: a third $4.50 order would leave -13.5 < -12
+        poll(h, c, 2, cid="c3")
+    finally:
+        del LINKS["slug-b"], LINKS["slug-c"]
+    lv = h.orders.frame("live")
+    assert list(lv.status) == ["filled", "filled", "blocked"] and lv.block_reason.iloc[-1] == "total loss room"
+    assert h.halted is None                 # open risk blocks new orders; only settled losses stop for good
+
+
+def test_quarter_kelly_sizes_the_match_position(tmp_path):
+    h, c = live_hook(tmp_path, [], sizing="kelly", bankroll=118.0)
+    h.trader = None
+    h.modes = ("shadow",)
+    poll(h, c, 0)                                       # fair .59, limit .52: f* = (.59 - .5252) / .4748 = .1365
+    o = h.orders.frame()
+    usd = 0.25 * (0.59 - T.S.cost_of(0.52)) / (1 - T.S.cost_of(0.52)) * 118.0
+    assert o.qty[0] == int(usd // (0.52 + T.fee(0.52))) == 7
+    poll(h, c, 1.5)                                     # fills 7 at .50: the position is near its Kelly size
+    poll(h, c, 301.5)                                   # same edge 5 min later: only the gap to the target is left
+    o = h.orders.frame()
+    assert o.status.iloc[-1] == "blocked" and o.block_reason.iloc[-1] == "kelly"
+
+
+def test_kelly_shrinks_after_losses_and_never_exceeds_the_order_cap(tmp_path):
+    h, c = live_hook(tmp_path, [], sizing="kelly", bankroll=1000.0)
+    h.trader, h.modes = None, ("shadow",)
+    assert h._size("shadow", NOW, "c1", 0.59, 0.52) == int(5.0 // (0.52 + T.fee(0.52)))   # Kelly wants $34: capped at $5
+    h.orders.insert(dict(mode="shadow", ts=NOW, cid="z", status="filled", cost=10, pnl=-990.0, settled_ts=NOW))
+    assert h._size("shadow", NOW, "c1", 0.59, 0.52) == 0                                   # equity $10: under a contract
+
+
+def test_stage_two_defaults_and_a_fresh_stop(tmp_path):
+    lim = T.PmusLimits()
+    assert (lim.max_match_usd, lim.max_total_loss, lim.sizing, lim.first_frac, lim.bankroll) == (5.0, 150.0, "first", 0.01, 67.20)
+    db = L.PmusDB(":memory:")
+    od = T.OrderDB(db.conn)
+    od.insert(dict(mode="live", ts=1000.0, cid="old", status="filled", cost=50.0, pnl=-50.0, settled_ts=2000.0))     # stage 1
+    od.insert(dict(mode="live", ts=5000.0, cid="new", status="filled", cost=4.0, pnl=-4.0, settled_ts=6000.0))
+    assert od.pnl("live", sent_since=3000.0) == (-4.0, 1) and od.pnl("live") == (-54.0, 2)
+    h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP"), stage_start=3000.0, max_total_loss=30.0, max_daily_loss=1e9),
+                         trader=FakeTrader([]), wall=Clock(), settle_every_s=1e9)
+    assert h._blocked("live", 7000.0, 7000.0, "c9", 0, 1.0) is None                 # -4 since the stage: room left
+    assert h.halted is None
+
+
+def test_live_kelly_sizes_from_the_account_balance(tmp_path):
+    class Bal(FakeTrader):
+        def balance(self):
+            return {"currentBalance": 200.0}
+    db = L.PmusDB(":memory:")
+    c = Clock()
+    h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP"), stage_start=0.0), trader=Bal([]), wall=c, settle_every_s=1e9)
+    assert h.equity("live", NOW) == pytest.approx(67.20)                              # before the first read: bankroll
+    h.refresh_balance()
+    T.OrderDB(db.conn).insert(dict(mode="live", ts=NOW, cid="z", status="filled", cost=3.0))
+    assert h.equity("live", NOW) == pytest.approx(203.0)                              # cash + open at cost
+    assert h.equity("shadow", NOW) == pytest.approx(203.0)                            # shadow sizes like live
+
+
+def test_first_gap_sizing_buys_once_per_match(tmp_path):
+    h, c = live_hook(tmp_path, [], sizing="first", bankroll=300.0)
+    h.trader, h.modes = None, ("shadow",)
+    poll(h, c, 0)                                       # 1% of $300 = $3 at .52 + fee: 5 contracts
+    o = h.orders.frame()
+    assert o.qty[0] == int(3.0 // (0.52 + T.fee(0.52))) == 5
+    poll(h, c, 1.5)                                     # fills all 5 at .50 ($2.59): under a contract of room left
+    poll(h, c, 301.5)                                   # a later gap in the same match: nothing more
+    o = h.orders.frame()
+    assert o.status[0] == "filled" and o.block_reason.iloc[-1] == "at 1% target"
+
+
+def test_a_partial_first_fill_is_topped_up_on_later_gaps(tmp_path):
+    db = L.PmusDB(":memory:")
+    c = Clock()
+    h = T.PmusTraderHook(db, T.PmusLimits(stop_file=str(tmp_path / "STOP"), sizing="first", bankroll=300.0, stage_start=0.0), wall=c,
+                         settle_every_s=1e9)
+    poll(h, c, 0)
+    db.add_size((NOW + 1, "c1", None, 0.48, 50, 0.50, 1, 0, 0))   # the book shows 1 contract: 1 of 5 fills
+    poll(h, c, 1.5)
+    poll(h, c, 301.5)                                   # next gap: tops up toward $3
+    o = h.orders.frame()
+    assert list(o.fill_qty[:1]) == [1] and o.qty.iloc[-1] == int((3.0 - o.cost[0]) // (0.52 + T.fee(0.52))) == 4
+
+
+def test_an_unfilled_first_gap_leaves_the_match_open(tmp_path):
+    h, c = live_hook(tmp_path, [], sizing="first", bankroll=300.0)
+    h.trader, h.modes = None, ("shadow",)
+    poll(h, c, 0)
+    poll(h, c, 1.5, a=0.53)                             # price gone: unfilled
+    poll(h, c, 301.5)                                   # the next gap is still the first to fill
+    o = h.orders.frame()
+    assert list(o.status[:2]) == ["unfilled", "pending"]

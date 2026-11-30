@@ -633,7 +633,7 @@ def test_polymarket_us_tab_shows_the_traders_real_and_shadow_orders(monkeypatch,
     at = app(monkeypatch, str(tmp_path / "lag.db"))
     assert not at.exception
     labels = [x.label for x in at.metric]
-    assert labels.count("Settled P&L") >= 2 and "Before the final stop" in labels and "Polymarket US real money" in labels
+    assert labels.count("Settled P&L") >= 2 and "Room to the final stop" in labels and "Polymarket US real money" in labels
     assert any("1 order(s) with no final answer yet" in c.value for c in at.caption)
     tables = [d.value for d in at.dataframe if "limit_cost" in d.value.columns]
     assert [set(t["mode"]) for t in tables] == [{"live"}, {"shadow"}] and [len(t) for t in tables] == [3, 2]   # real money first
@@ -641,6 +641,28 @@ def test_polymarket_us_tab_shows_the_traders_real_and_shadow_orders(monkeypatch,
     assert {"Price test (the fixed rule)", "Hold to the end (paper, verdict of record)", "Shadow trader"} <= set(tests.index)
     assert "on 2 matches" in tests.loc["Shadow trader", "So far"] or "on 1 matches" in tests.loc["Shadow trader", "So far"]
     assert not any("Nothing is bought" in c.value for c in at.caption)
+
+def test_real_money_counts_only_the_current_stage(monkeypatch, tmp_path):
+    import time as _time
+
+    import pmus_logger
+    import pmus_trader
+    now, t0 = _time.time(), pmus_trader.PmusLimits().stage_start
+    lag_db(str(tmp_path / "lag.db"))
+    pmus_file(str(tmp_path / "pmus.db"), now)
+    with pmus_logger.PmusDB(str(tmp_path / "pmus.db")) as db:
+        od = pmus_trader.OrderDB(db.conn)
+        od.insert(dict(mode="live", ts=t0 - 3600, cid="old", slug="aec-cs2-old", game="cs2", status="filled", fill_qty=30, cost=15.0,
+                       pnl=-15.0, settled_ts=t0 - 60))
+        od.insert(dict(mode="live", ts=max(now - 300, t0 + 1), cid="new", slug="aec-cs2-new", game="cs2", status="filled", fill_qty=4,
+                       cost=2.0, pnl=2.0, settled_ts=now))
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception
+    m = {x.label: x for x in at.metric}
+    assert m["Settled P&L"].value == "+$2.00"                                   # stage 1's -$15 isn't in it
+    assert any("stage 1" in c.value and "-$15.00" in c.value for c in at.caption)
+    live = next(d.value for d in at.dataframe if "limit_cost" in d.value.columns)
+    assert list(live["slug"]) == ["aec-cs2-new"]
 
 def test_quote_window_tops_up_and_trims(tmp_path):
     import dashboard
@@ -666,5 +688,5 @@ def test_dashboard_metrics_for_the_trader():
                       dict(mode="live", ts=NOW, cid="c3", status="blocked", cost=None, fee=None, pnl=None, settled_ts=None, block_reason="match cap")])
     m = D.pmus_trader_metrics(o, "live", now=NOW + 60)
     assert m["orders"] == 3 and m["filled"] == 2 and m["total"] == -1.0 and m["roi"] == pytest.approx(-0.1)
-    assert m["to_stop"] == pytest.approx(T.PmusLimits().max_total_loss - 1.0) and m["blocked"] == {"match cap": 1}
+    assert m["to_stop"] == pytest.approx(T.PmusLimits().max_total_loss) and m["blocked"] == {"match cap": 1}   # sent before the stage: not counted
     assert D.pmus_trader_metrics(o, "shadow") is None

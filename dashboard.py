@@ -1361,9 +1361,10 @@ def cut_view(t: pd.DataFrame, start: float | None) -> None:
         quick_table(t)
 
 
-def pmus_trader_metrics(o: pd.DataFrame, mode: str, now: float | None = None) -> dict | None:
-    """Orders, fills, P&L and room to the stops for one mode of the Polymarket US trader (pmus_orders)."""
-    g = o[o["mode"] == mode] if len(o) else o
+def pmus_trader_metrics(o: pd.DataFrame, mode: str, now: float | None = None, since: float = 0.0) -> dict | None:
+    """Orders, fills, P&L and room to the stops for one mode of the Polymarket US trader (pmus_orders), counting orders
+    sent at or after `since`."""
+    g = o[(o["mode"] == mode) & (o["ts"] >= since)] if len(o) else o
     if g is None or g.empty:
         return None
     now = time.time() if now is None else now
@@ -1380,15 +1381,16 @@ def pmus_trader_metrics(o: pd.DataFrame, mode: str, now: float | None = None) ->
     return {"orders": len(att), "filled": len(f), "fill_rate": len(f) / len(att) if len(att) else float("nan"),
             "bought": float(f["cost"].sum()), "total": total, "matches": n, "roi": roi, "se": se, "today": today,
             "open": float(f.loc[f["settled_ts"].isna(), "cost"].sum()), "fees": float(f["fee"].sum()),
-            "to_daily_stop": lim.max_daily_loss + today, "to_stop": lim.max_total_loss + total,
+            "to_daily_stop": lim.max_daily_loss + today,
+            "to_stop": lim.max_total_loss + float(s.loc[s["ts"] >= lim.stage_start, "pnl"].sum()) - float(f.loc[f["settled_ts"].isna(), "cost"].sum()),
             "unknown": int(g["status"].isin(["error", "pending"]).sum()), "rejected": int((g["status"] == "rejected").sum()),
             "blocked": g.loc[g["status"] == "blocked", "block_reason"].value_counts().head(5).to_dict(),
             "last": float(att["ts"].max()) if len(att) else None}
 
 
 HELD_BACK = {"holds_other_side": "already holds the other team", "match cap": "match limit reached", "open cap": "open limit reached",
-             "daily loss": "daily loss stop", "daily order cap": "daily order limit", "stop file": "stop file", "market paused": "market paused",
-             "rebate ended": "rebate ended", "no_limit": "no price clears the edge", "size": "under 1 contract"}
+             "daily loss": "daily loss stop", "total loss room": "no room left before the total-loss stop", "daily order cap": "daily order limit", "stop file": "stop file", "market paused": "market paused",
+             "rebate ended": "rebate ended", "no_limit": "no price clears the edge", "size": "under 1 contract", "first gap only": "match already has its one buy", "at 1% target": "match already holds its 1% of equity", "kelly": "already at its Kelly size (or the edge is too small for a contract)"}
 
 
 def held_back(blocked: dict) -> str:
@@ -1419,25 +1421,38 @@ def pmus_trader_metrics_row(m: dict, live: bool) -> None:
     row.metric("Today (UTC)", _cents(m["today"]), f"${max(m['to_daily_stop'], 0):,.2f} before the ${lim.max_daily_loss:.0f} daily stop",
                delta_color="off", delta_arrow="off")
     if live:
-        row.metric("Before the final stop", f"${max(m['to_stop'], 0):,.2f}", f"stops for good at -${lim.max_total_loss:.0f} settled",
-                   delta_color="off", delta_arrow="off")
+        row.metric("Room to the final stop", f"${max(m['to_stop'], 0):,.2f}", f"P&L since {pd.Timestamp(lim.stage_start, unit='s', tz='UTC'):%b %d %H:%M} UTC minus everything open, down to -${lim.max_total_loss:.0f}",
+                   delta_color="off", delta_arrow="off",
+                   help="New orders need this much room: open positions count as if lost. Settled losses of the full amount stop it for good.")
 
 
 def pmus_real_money(o: pd.DataFrame) -> None:
     """Top of the tab: the real-money trader (pmus_orders, mode live) against the fixed stop rules."""
     lim = pmus_trader.PmusLimits()
     st.subheader("Real money")
-    m = pmus_trader_metrics(o, "live") if len(o) else None
+    t0 = lim.stage_start
+    m = pmus_trader_metrics(o, "live", since=t0) if len(o) else None
+    old = pmus_trader_metrics(o[o["ts"] < t0], "live") if len(o) else None
     if m is None:
-        st.info("Off: no real-money orders in this database. The trader runs in shadow mode (below, under Tests).")
-        return
+        st.info("No real-money orders since the current settings started"
+                + (f" ({pd.Timestamp(t0, unit='s', tz='UTC'):%b %d %H:%M} UTC)." if old else ". The trader runs in shadow mode (below, under Tests)."))
+        if old is None:
+            return
     paused = os.path.exists(lim.stop_file)
     st.caption(("**Paused** (stop file present). " if paused else "") +
                f"An IOC order when Polymarket US is {pmus_score.MIN_EDGE:.0%}+ cheaper than global after the rebated fee: "
-               f"${lim.order_usd:.0f} an order, ${lim.max_match_usd:.0f} a match, ${lim.max_open_usd:.0f} open, one team per match. "
+               f"{pmus_trader.sizing_label(lim)} (at most ${lim.order_usd:.0f} an order), ${lim.max_match_usd:.0f} a match, "
+               f"${lim.max_open_usd:.0f} open, one team per match. "
                f"Real orders stop on {pd.Timestamp(lim.rebate_until, unit='s', tz='UTC'):%b %d %Y} when the fee rebate ends.")
+    st.caption(f"**Since {pd.Timestamp(t0, unit='s', tz='UTC'):%b %d %H:%M} UTC** (quarter Kelly until Nov 30 18:45 UTC, then "
+               f"{pmus_trader.sizing_label(lim)}; ${lim.max_match_usd:.0f} a match, "
+               f"${lim.max_total_loss:.0f} stop counting open positions)."
+               + (f" Before that, stage 1 (flat $5 orders, $20 a match, $25 stop): {old['filled']} fills, ${old['bought']:,.2f} bought, "
+                  f"settled {_cents(old['total'])} on {old['matches']} matches; not counted below." if old else ""))
+    if m is None:
+        return
     pmus_trader_metrics_row(m, live=True)
-    cmp = pmus_trader.live_vs_shadow(o)
+    cmp = pmus_trader.live_vs_shadow(o, t0)
     notes = []
     if cmp:
         notes.append("**Stop rule** (real vs shadow since the first real order): " + cmp.split(": ", 1)[1])
@@ -1451,7 +1466,7 @@ def pmus_real_money(o: pd.DataFrame) -> None:
         st.caption(n)
     if m["blocked"]:
         st.caption(held_back(m["blocked"]))
-    pmus_orders_table(o[o["mode"] == "live"], 20)
+    pmus_orders_table(o[(o["mode"] == "live") & (o["ts"] >= t0)], 20)
 
 
 def pmus_tests_table(d: dict, stat: dict, sig: pd.DataFrame) -> None:
@@ -1667,11 +1682,12 @@ def overview(orders: pd.DataFrame, beat: dict | None, last_quote: float | None, 
                "On" if m["last"] and time.time() - m["last"] < 86400 else "No order in 24h",
                "none here" if m is None else f"last order {(time.time() - m['last']) / 60:.0f} min ago", delta_color="off", delta_arrow="off")
 
-    pm = pmus_trader_metrics(p["orders"], "live") if p is not None and len(p.get("orders", [])) else None
+    pm = (pmus_trader_metrics(p["orders"], "live", since=pmus_trader.PmusLimits().stage_start)
+          if p is not None and len(p.get("orders", [])) else None)
     if pm is not None:
         row.metric("Polymarket US real money", "Paused (stop file)" if os.path.exists(pmus_trader.PmusLimits().stop_file) else
                    "On" if pm["last"] and time.time() - pm["last"] < 86400 else "No order in 24h",
-                   f"{_cents(pm['total'])} settled on {pm['matches']} matches, ${max(pm['to_stop'], 0):,.2f} before the final stop",
+                   f"{_cents(pm['total'])} settled on {pm['matches']} matches since the Kelly restart, ${max(pm['to_stop'], 0):,.2f} room to the stop",
                    delta_color="off", delta_arrow="off")
 
     st.subheader("Real money")
