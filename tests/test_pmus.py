@@ -150,9 +150,9 @@ def test_both_halves_must_be_positive():
 
 # -- the logger -------------------------------------------------------------------------------
 
-def us_event(slug, live, a, b, bid="0.6000", ask="0.6200", start="2026-11-25T18:00:00Z", ended=False):
+def us_event(slug, live, a, b, bid="0.6000", ask="0.6200", start="2026-11-25T18:00:00Z", ended=False, kind="esports_match_winner"):
     return {"slug": slug, "title": f"{a} vs. {b}", "live": live, "ended": ended, "startTime": start, "markets": [
-        {"slug": "aec-" + slug, "sportsMarketType": "esports_match_winner", "closed": False, "gameStartTime": start,
+        {"slug": "aec-" + slug, "sportsMarketType": kind, "closed": False, "gameStartTime": start,
          "bestBidQuote": {"value": bid, "currency": "USD"} if bid else None, "bestAskQuote": {"value": ask, "currency": "USD"} if ask else None,
          "marketSides": [{"long": True, "team": {"name": a}}, {"long": False, "team": {"name": b}}]}]}
 
@@ -180,7 +180,9 @@ class FakeSession:
         if url.endswith("/book"):
             return Resp({"marketData": {"transactTime": "2026-11-25T18:34:42Z", "bids": [{"px": {"value": "0.60"}, "qty": "10"}, {"px": {"value": "0.55"}, "qty": "99"}],
                                         "offers": [{"px": {"value": "0.62"}, "qty": "7.5"}, {"px": {"value": "0.63"}, "qty": "20"}]}})
-        return Resp({"events": self.events[:params["limit"]]})
+        darts = "/sports/darts/" in url                    # the gateway lists darts on its own path
+        ev = [e for e in self.events if (e["markets"][0]["sportsMarketType"] == "darts_match_winner") == darts]
+        return Resp({"events": ev[:params["limit"]]})
 
 
 class FakePoly:
@@ -188,7 +190,7 @@ class FakePoly:
         self.m, self.result = matches, None
 
     def upcoming(self, games, now, ahead, back):
-        return self.m
+        return [m for m in self.m if m.game in games]            # like the real client: only the games asked for
 
     def _get(self, url, _retries=None, **params):
         return [] if self.result is None else [{"closed": True, "outcomePrices": self.result}]
@@ -707,3 +709,102 @@ def test_one_side_account_skips_the_other_team_until_the_result():
     assert set(zip(one.cid, one.side)) == {("m", 0), ("n", 1)}
     later = fills([("m", 0, 0, .50), ("m", 1, 200, .40)])            # the first result is known by then
     assert list(P.ledger(later, book([]), g, one_side=True)["side"]) == [0, 1]
+
+
+def test_darts_are_logged_from_their_own_us_path_and_kept_out_of_verdicts():
+    clock = [NOW.timestamp()]
+    events = [us_event("cs2-a-b-2026-11-25", True, "Beta Squad", "Alpha Team"),
+              us_event("modus-gw-kw-2026-11-25", True, "Keane Barry", "Gian van Veen", kind="darts_match_winner")]
+    poly = FakePoly([pm("c1", "Alpha Team", "Beta Squad"), pm("d1", "Gian van Veen", "Keane Barry", game="modus")])
+    clob = FakeClob({"c10": PolyQuote(.40, .42, 1.0), "c11": PolyQuote(.58, .60, 1.0), "d10": PolyQuote(.40, .42, 1.0), "d11": PolyQuote(.58, .60, 1.0)})
+    with L.PmusDB(":memory:") as db:
+        sess = FakeSession(events)
+        lg = L.PmusLogger(db, poly, clob, session=sess, wall=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        lg.refresh()
+        assert {m["game"] for m in lg.links.values()} == {"cs2", "modus"} and "modus" in L.EXTRA_GAMES
+        assert lg.poll() == 2 and any("/sports/darts/" in u for u, _ in sess.calls)
+        for cid in ("c1", "d1"):
+            db.add_quotes([(clock[0] + t, clock[0] + t, cid, 1, .49, .50, .39, .41) for t in (0, 1.5, 3)])
+        lg.housekeeping()
+        assert set(db.signals().cid) == {"c1"} and set(db.signals(extra=True).cid) == {"d1"}
+        assert "darts (modus/pdcdarts; in no verdict): 1 signals on 1 matches" in L.report(db, clock[0])
+
+
+def test_pre_match_rows_go_to_their_own_tables_and_never_into_the_frozen_log():
+    clock = [NOW.timestamp()]
+    later = NOW + timedelta(hours=6)
+    events = [us_event("cs2-a-b-2026-11-25", True, "Beta Squad", "Alpha Team"),
+              us_event("cs2-e-f-2026-11-26", False, "Foxtrot Gaming", "Echo Esports", bid="0.3400", ask="0.3600",
+                       start=later.strftime("%Y-%m-%dT%H:%M:%SZ"))]
+    future = PolyMatch(condition_id="p1", event_id="ep1", slug="p1", title="Echo Esports vs Foxtrot Gaming", game="cs2", league="",
+                       outcomes=("Echo Esports", "Foxtrot Gaming"), token_ids=("p10", "p11"), start_time=later, closed=False, winner=None, volume=0.0)
+    poly = FakePoly([pm("c1", "Alpha Team", "Beta Squad"), future])
+    # global: Echo 0.40/0.42 -> Foxtrot (US long) 0.59 fair vs US ask 0.36: a pre-match gap
+    clob = FakeClob({"c10": PolyQuote(.40, .42, 1.0), "c11": PolyQuote(.58, .60, 1.0), "p10": PolyQuote(.40, .42, 1.0), "p11": PolyQuote(.58, .60, 1.0)})
+    with L.PmusDB(":memory:") as db:
+        sess = FakeSession(events)
+        lg = L.PmusLogger(db, poly, clob, session=sess, wall=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        lg.refresh()
+        assert lg.poll() == 1 and set(db.recent(0).cid) == {"c1"}                 # the in-play log is unchanged
+        assert lg.poll_pre() == 1
+        q = db.pre_quotes()
+        assert list(q.cid) == ["p1"] and (q.us_bid.iloc[0], q.us_ask.iloc[0], q.g_bid.iloc[0]) == (.34, .36, .40)
+        assert db.conn.execute("SELECT COUNT(*) FROM pmus_pre_sizes WHERE cid = 'p1'").fetchone()[0] == 1
+        assert db.conn.execute("SELECT COUNT(*) FROM pmus_sizes WHERE cid = 'p1'").fetchone()[0] == 0
+        clock[0] += 20
+        lg.poll_pre()
+        assert db.conn.execute("SELECT COUNT(*) FROM pmus_pre_sizes").fetchone()[0] == 1      # one book read per match per 10 min
+        lg.housekeeping()
+        assert "p1" not in set(db.signals().cid) and "pre-match log" in L.report(db, clock[0])
+
+
+def test_pre_match_rule_constants_are_frozen():
+    import pmus_pre_paper as PP
+    assert (PP.MIN_EDGE, PP.MIN_FAIR, PP.MAX_G_SPREAD, PP.MAX_US_SPREAD) == (0.04, 0.35, 0.04, 0.06)
+    assert (PP.ARRIVE_S, PP.ARRIVE_MAX_S, PP.COOLDOWN_S, PP.MAX_FILLS) == (5.0, 40.0, 300.0, 20)
+    assert (PP.LOOKS, PP.MAX_DAYS, PP.T_EARLY, PP.T_LAST) == ((150, 300, 500), 45.0, 3.0, 2.5)
+    assert PP.REBATE_UNTIL == datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+
+
+def test_pre_match_signal_fills_on_the_next_row_and_the_fee_rises_in_january():
+    import pmus_pre_paper as PP
+    def rows(t0):
+        return pd.DataFrame([dict(ts=t0 + t, us_bid=.59, us_ask=.60, g_bid=.69, g_ask=.71) for t in (0, 15, 30)])
+    s = PP.pre_signals(rows(T), 0, T + 3600)
+    (r,) = s[s.filled == 1].to_dict("records")
+    assert r["side"] == 0 and r["fill_ts"] == T + 15 and r["fill_ask"] == .60
+    assert PP.fee_at(PP.REBATE_UNTIL - 1) == pytest.approx(0.02085) and PP.fee_at(PP.REBATE_UNTIL) == 0.0695
+    slow = pd.DataFrame([dict(ts=T + t, us_bid=.59, us_ask=.60, g_bid=.69, g_ask=.71) for t in (0, 60)])
+    assert PP.pre_signals(slow, 0, T + 3600).filled.sum() == 0                       # no row within 40s: no fill
+    wide = rows(T).assign(us_bid=.50)
+    assert PP.pre_signals(wide, 0, T + 3600).empty                                     # US spread over 6c: no signal
+
+
+def test_pre_match_paper_account_scores_once_the_match_starts_and_settles():
+    import pmus_pre_paper as PP
+    with L.PmusDB(":memory:") as db:
+        start = T + 3600
+        db.upsert_match({"cid": "p1", "slug": "aec-cs2-x", "game": "cs2", "title": "X vs Y", "name0": "X", "name1": "Y", "side0": 0, "start_ts": start})
+        db.add_pre_quotes([(T + t, T + t, "p1", .59, .60, .69, .71) for t in (0, 15, 30)])
+        assert db.score_pre(T + 100) == 0                                               # not started: not final yet
+        assert db.score_pre(start + 120) == 1 and db.score_pre(start + 200) == 0       # scored once
+        t = db.rebuild_pre_paper()
+        assert len(t) == 1 and t.contracts.iloc[0] == 3 and t.status.iloc[0] == "open"
+        db.set_result("p1", 0, start + 7200)
+        t = db.rebuild_pre_paper()
+        assert t.status.iloc[0] == "settled" and t.pnl.iloc[0] == pytest.approx(3 - t.cost.iloc[0])
+        assert PP.verdict(t, T, start + 7200)["verdict"] == "collecting"
+        db.set_status(updated_ts=T, linked=1, live=0, polls=1, errors=0, limited=0, note="")
+        assert "pre-match paper account: 1 trades" in L.report(db, start + 7200)
+
+
+def test_pre_match_live_sized_copy_buys_one_percent_once_per_match_and_one_team():
+    import pmus_pre_paper as PP
+    sig = pd.DataFrame([dict(cid="m", side=0, ts=T, filled=1, fill_ts=T + 15, fill_ask=.50, start_ts=T + 3600),
+                        dict(cid="m", side=1, ts=T + 400, filled=1, fill_ts=T + 415, fill_ask=.40, start_ts=T + 3600),
+                        dict(cid="m", side=0, ts=T + 800, filled=1, fill_ts=T + 815, fill_ask=.50, start_ts=T + 3600)])
+    ms = pd.DataFrame([dict(cid="m", side0=0, result=0, result_ts=T + 9000)])
+    t = PP.ledger_live(sig, pd.DataFrame(), ms)
+    # 1% of $200 = $2: 3 contracts at ~.52 (full fee) is $1.55, under $2; the top-up wants $0.45, under one contract
+    assert list(t.side) == [0] and t.contracts.iloc[0] == 3 and t.cost.sum() <= 2.0
+    assert t.pnl.iloc[0] == pytest.approx(3 - t.cost.iloc[0]) and PP.max_drawdown(t) == 0.0

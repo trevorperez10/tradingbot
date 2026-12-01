@@ -31,6 +31,7 @@ import metrics
 import paper_trader
 import pmus_cut
 import pmus_paper
+import pmus_pre_paper
 import pmus_quick
 import pmus_score
 import pmus_trader
@@ -141,7 +142,7 @@ def load_lag_marks(path: str, tickers: tuple[str, ...], mtime: float) -> pd.Data
 def trade_dbs() -> list[str]:
     """Database files the sidebar and the Lag bot tab may open. The tennis test is retired and the Polymarket US
     logger has its own format and tab."""
-    return [f for f in sorted(glob.glob("*.db")) if not any(x in Path(f).name for x in ("tennis", "pmus"))]
+    return [f for f in sorted(glob.glob("*.db")) if not any(x in Path(f).name for x in ("tennis", "pmus", "arb"))]
 
 
 def lag_db(selected: str) -> str | None:
@@ -1203,6 +1204,9 @@ def load_pmus(path: str, mtime: float) -> dict:
         now = time.time()
         return {"status": db.status(), "signals": db.signals(), "recent": db.recent(now - 60), "sizes": db.sizes(now - 86400),
                 "matches": db.matches(), "paper": db.paper(), "paper_one_side": db.paper(one_side=True), "quick": db.quick(), "quick_start": db.quick_start(), "cut": db.cut(), "cut_start": db.cut_start(),
+                "pre_paper": db.pre_paper(), "pre_live": db.pre_paper(live_sized=True), "pre_start": db.pre_start(), "pre_sizes": db.conn.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT cid) FROM pmus_pre_quotes").fetchone() + db.conn.execute(
+                    "SELECT COUNT(*) FROM pmus_pre_sizes").fetchone(),
                 "orders": pmus_trader.OrderDB(db.conn).frame()}
 
 
@@ -1497,6 +1501,24 @@ def pmus_tests_table(d: dict, stat: dict, sig: pd.DataFrame) -> None:
         cs = pmus_cut.stats(d["cut"])
         label, text = cut_verdict_line(pmus_cut.verdict(d["cut"], d["cut_start"], now))
         rows.append(("Cut losers at 3 minutes", "Sell only the trades losing after 3 minutes.", f"{_cents(cs['pnl'])}, ROI {pm(cs)}", label, text))
+    if d.get("pre_start") is not None:
+        t = d["pre_paper"]
+        q = pmus_pre_paper.stats(t)
+        v = pmus_pre_paper.verdict(t, d["pre_start"], now)
+        rows_logged, pre_matches, reads = d["pre_sizes"]
+        if v["verdict"] == "collecting":
+            label, text = "Collecting", (f"{v['matches']} of {v['next_look'] or pmus_pre_paper.LOOKS[-1]} settled matches to the next look, day "
+                                         f"{v['days']:.1f} of {pmus_pre_paper.MAX_DAYS:.0f}. Logged {pre_matches} matches before their start, "
+                                         f"{reads} book reads.")
+        else:
+            label, text = v["verdict"], f"Decided at the look at {v['look']} matches. Real money would still need your decision."
+        rows.append(("Pre-match gaps (paper)", "The same gaps before the match starts, held to the result. Does it make money?",
+                     f"{_cents(q['pnl'])}, ROI {pm(q)}, {len(t)} trades" if len(t) else "no trade yet", label, text))
+        tl = d.get("pre_live", pd.DataFrame())
+        ql = pmus_pre_paper.stats(tl)
+        rows.append(("Pre-match, sized like real money", f"The same trades at 1% of ${pmus_pre_paper.LIVE_BANKROLL:.0f} per match, one team, $5 caps.",
+                     (f"{_cents(ql['pnl'])}, ROI {pm(ql)}, max drawdown {pmus_pre_paper.max_drawdown(tl):.0%}" if len(tl) else "no trade yet"),
+                     "Info", "What real money would have made; not a verdict."))
     sh = pmus_trader_metrics(d.get("orders", pd.DataFrame()), "shadow") if len(d.get("orders", [])) else None
     if sh is not None:
         rows.append(("Shadow trader", "The real trader's orders, with simulated fills.",
@@ -1640,6 +1662,173 @@ def live_prices_view(path: str, d: dict, sig: pd.DataFrame) -> None:
 
 
 # --------------------------------------------------------------------------
+# Arbitrage (arb_logger.py): what a Kalshi + Polymarket US arbitrage bot would have made
+# --------------------------------------------------------------------------
+
+ARB_FALLBACK_CONTRACTS = 3           # unread episodes: size unknown, as research/kalshi_pmus_arb.py assumed
+ARB_CAPS = (25, 100, 500)            # dollars a bot puts into one episode
+
+
+def arb_db() -> str | None:
+    env = os.environ.get("DASHBOARD_ARB_DB")
+    if env:
+        return env if os.path.exists(env) else None
+    found = [p for p in glob.glob("arb*.db") if os.path.exists(p)]
+    return max(found, key=db_mtime) if found else None
+
+
+@st.cache_data(ttl=10, show_spinner=False, max_entries=2)
+def load_arb(path: str, mtime: float) -> tuple[pd.DataFrame, dict]:
+    """Episodes and status. Since Dec 1 2026 the multi-sport logger writes `arb_eps` (sport `grp`, `phase`, Polymarket US
+    event / market ids); `arb_episodes` holds the Nov 30 esports-only rows and is read only when `arb_eps` is absent.
+    In two-way sports, Kalshi YES on A and Kalshi NO on B against the same US leg are one opportunity, so episodes are
+    deduped on (US event, US market, US leg, time), keeping the most profitable, as `arb_logger.report()` does."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        stat = dict(con.execute("SELECT k, v FROM arb_status").fetchall()) if "arb_status" in tables else {}
+        if "arb_eps" in tables:
+            ep = pd.read_sql_query("SELECT * FROM arb_eps ORDER BY ts", con)
+            if len(ep):
+                ep = (ep.assign(_p=ep["profit_best_reb"].fillna(-1e9)).sort_values("_p", ascending=False)
+                        .drop_duplicates(["us_event", "us_market", "us_leg", "ts"]).drop(columns="_p").sort_values("ts"))
+        elif "arb_episodes" in tables:
+            ep = pd.read_sql_query("SELECT * FROM arb_episodes ORDER BY ts", con).assign(grp="esports", phase="in_play")
+        else:
+            ep = pd.DataFrame()
+    except Exception:
+        ep, stat = pd.DataFrame(), {}
+    finally:
+        con.close()
+    return ep, stat
+
+
+def arb_simulate(ep: pd.DataFrame, cap_usd: float, full_fee: bool = False) -> pd.DataFrame:
+    """Per episode, what a bot would have locked in (the pair settles at $1 whoever wins; voids and one-legged fills
+    are not modelled). A bot acts on the episode's 2nd tick, reads the books, and:
+      best: buys the contracts on offer at both venues' best prices, if the pair still pays then;
+      walk: walks both books while each contract still pays, up to `cap_usd` of capital;
+      unread: when the US book wasn't read, ARB_FALLBACK_CONTRACTS at the quoted margin (size unknown).
+    With full_fee the Polymarket US fee isn't rebated (from Jan 1 2027)."""
+    if ep.empty:
+        return ep.assign(best=[], walk=[], unread=[], capital=[])
+    e = ep.copy()
+    ok = e["read_status"].eq("ok")
+    margin = e["margin_full"] if full_fee else e["margin_reb"]
+    if full_fee and "profit_best_full" in e.columns:
+        best = e["profit_best_full"].where(ok)
+        walk_p, walk_n = e["profit_walk_full"], e["n_walk"]
+    elif full_fee:
+        # the first (esports-only) logger stored the full-fee profit for the walked book only; scale the best price the same way
+        ratio = (e["profit_walk_full"] / e["profit_walk_reb"]).where(e["profit_walk_reb"] > 0)
+        best = (e["profit_best_reb"] * ratio).where(ok)
+        walk_p, walk_n = e["profit_walk_full"], e["n_walk"]
+    else:
+        best, walk_p, walk_n = e["profit_best_reb"].where(ok), e["profit_walk_reb"], e["n_walk"]
+    # The capital per episode caps both estimates (a pair costs about $1; tennis books can show thousands of contracts at
+    # the best price). Walking takes the best-price contracts first, then the deeper ones at their average profit, so it
+    # is never below the best-price figure.
+    nb = e["n_best"].fillna(0.0)
+    best_per = (best / nb).where(nb > 0, 0.0)
+    nb_cap = nb.clip(upper=cap_usd)
+    deep_n, deep_p = (walk_n - nb).clip(lower=0), (walk_p - best_per * nb)
+    deep_per = (deep_p / deep_n).where(deep_n > 0, 0.0)
+    n_cap = walk_n.clip(upper=cap_usd).where(ok)
+    walk = best_per * nb_cap + deep_per * (n_cap - nb_cap).clip(lower=0)
+    best = best_per * nb_cap
+    e["best"] = best.where(ok).clip(lower=0).fillna(0.0)
+    e["walk"] = walk.where(ok).clip(lower=0).fillna(0.0)
+    e["walk"] = e[["walk", "best"]].max(axis=1)
+    e["unread"] = (ARB_FALLBACK_CONTRACTS * margin).clip(lower=0).where(~ok, 0.0)
+    e["capital"] = n_cap.fillna(0.0)
+    return e
+
+
+def arb_view(path: str | None) -> None:
+    st.subheader("Arbitrage bot (simulated, nothing traded)")
+    st.caption("Kalshi on one outcome + Polymarket US on its complement (esports, tennis, NBA, college, NHL, NFL, soccer; pre-match "
+               "and in-play) when the pair costs under $1 after both venues' taker "
+               "fees, so it pays $1 whatever happens. Logged read-only by `arb_logger.py`: each episode is a gap that lasted "
+               "two ticks, and the bot is assumed to read both books then and buy what still pays. **Not modelled:** one leg "
+               "filling without the other, other bots taking the same prices, and voids (venues settle cancelled matches near "
+               "the last price; ~3% of esports matches, up to ~4c a pair). ITF tennis walkovers can lose on both legs (Kalshi pays "
+               "both players $0.50, Polymarket US the last price).")
+    if path is None:
+        st.info("No arbitrage log here. The server writes `/var/lib/tradingbot/arb.db` (set `DASHBOARD_ARB_DB`).")
+        return
+    ep, stat = load_arb(path, db_mtime(path))
+    upd = float(stat.get("updated_ts") or 0)
+    age = time.time() - upd if upd else None
+    ticks, errors = int(float(stat.get("ticks") or 0)), int(float(stat.get("errors") or 0))
+    if age is not None and age <= STALE_AFTER_S and errors > max(ticks, 100):
+        st.error(f"The arbitrage logger is up but failing: {errors:,} failed ticks against {ticks:,} good ones. Its numbers below stop "
+                 "where the failures began; see `journalctl -u arb-logger` on the server.")
+    elif age is not None and age <= STALE_AFTER_S:
+        st.success(f"Logging · checked in {age:.0f}s ago · {int(float(stat.get('linked') or 0))} matches linked · "
+                   f"{len(ep):,} episodes since it started" + (f" · {errors:,} failed ticks" if errors else ""))
+    else:
+        st.warning("The arbitrage logger isn't reporting" + (f" (last seen {age / 60:.0f} min ago)." if age else "."))
+    if ep.empty:
+        st.info("No episodes yet.")
+        return
+    c1, c2 = st.columns([2, 1])
+    cap = c1.select_slider("Capital per episode", options=list(ARB_CAPS), value=100, format_func=lambda v: f"${v}", key="arb_cap")
+    full = c2.toggle("Full Polymarket US fee (after Dec 31)", value=False, key="arb_full")
+    e = arb_simulate(ep, cap, full)
+    e["day"] = pd.to_datetime(e["ts"], unit="s", utc=True).dt.floor("D")
+    days = max((e["ts"].max() - e["ts"].min()) / 86400, 1 / 24)
+    per_day = (lambda v: f"{_cents(v / days)} a day") if days >= 1 else (lambda v: f"over {24 * days:.1f}h of logging")
+    read = e["read_status"].eq("ok")
+    row = st.container(horizontal=True, gap="medium")
+    row.metric("Conservative (best prices only)", _cents(e["best"].sum()), per_day(e["best"].sum()), delta_color="off", delta_arrow="off",
+               help="Only the contracts on offer at both venues' best prices (up to the capital per episode), on episodes whose books were read.")
+    row.metric(f"Walking the books (≤ ${cap} an episode)", _cents(e["walk"].sum()), per_day(e["walk"].sum()), delta_color="off", delta_arrow="off")
+    row.metric("Unread episodes (3-contract guess)", _cents(e["unread"].sum()), f"{(~read).sum():,} not read", delta_color="off", delta_arrow="off",
+               help="The US book is read at most every 6s to stay under its rate limit, so some episodes have no size reading.")
+    row.metric("Episodes", f"{len(e):,}", (f"{len(e) / days:,.0f} a day · " if days >= 1 else "") + f"{read.mean():.0%} read", delta_color="off", delta_arrow="off")
+    paying = e[read & (e["best"] > 0)]
+    st.caption(f"Of the read episodes, {len(paying):,} ({len(paying) / max(read.sum(), 1):.0%}) still paid at the best prices when the "
+               f"books were read; median margin {100 * (e['margin_full' if full else 'margin_reb']).median():.2f}c a pair; "
+               f"median {e['n_best'].where(read).median():.1f} contracts at the best prices. Capital is tied up until the match settles.")
+    cum = e.sort_values("ts").assign(time=lambda d: pd.to_datetime(d["ts"], unit="s", utc=True))
+    cum = cum.assign(**{"Conservative": cum["best"].cumsum(), f"Walk ≤ ${cap}": cum["walk"].cumsum()})
+    long = cum.melt(id_vars="time", value_vars=["Conservative", f"Walk ≤ ${cap}"], var_name="estimate", value_name="profit")
+    st.altair_chart(alt.Chart(long).mark_line(interpolate="step-after", strokeWidth=2).encode(
+        x=alt.X("time:T", title="UTC", scale=alt.Scale(type="utc")), y=alt.Y("profit:Q", title="Cumulative simulated profit ($)"),
+        color=alt.Color("estimate:N", title=None, legend=alt.Legend(orient="top"), scale=alt.Scale(range=[SERIES, KALSHI])),
+        tooltip=[alt.Tooltip("time:T", format="%b %d %H:%M", formatType="utc"), "estimate:N", alt.Tooltip("profit:Q", format="$.2f")]
+    ).properties(height=220), width="stretch")
+    group = [c for c in ("grp", "phase") if c in e.columns]
+    if group:
+        by = e.groupby(group).agg(episodes=("id", "size"), read=("read_status", lambda x: (x == "ok").mean()),
+                                  margin=("margin_full" if full else "margin_reb", "median"), conservative=("best", "sum"),
+                                  walk=("walk", "sum"), unread_guess=("unread", "sum")).reset_index()
+        st.markdown("**By sport and phase**")
+        st.dataframe(by.sort_values("conservative", ascending=False), hide_index=True, width="stretch", column_config={
+            "grp": "Sport", "phase": "Phase", "episodes": "Episodes", "read": st.column_config.NumberColumn("Read", format="percent"),
+            "margin": st.column_config.NumberColumn("Median margin / pair", format="$%.4f"),
+            "conservative": st.column_config.NumberColumn("Conservative", format="$%.2f"),
+            "walk": st.column_config.NumberColumn(f"Walk ≤ ${cap}", format="$%.2f"),
+            "unread_guess": st.column_config.NumberColumn("Unread (guess)", format="$%.2f")})
+    by_day = e.groupby(["day", *group]).agg(episodes=("id", "size"), read=("read_status", lambda s: (s == "ok").mean()),
+                                             conservative=("best", "sum"), walk=("walk", "sum"), unread_guess=("unread", "sum")).reset_index()
+    st.dataframe(by_day.sort_values("day", ascending=False), hide_index=True, width="stretch", column_config={
+        "day": st.column_config.DateColumn("Day (UTC)"), "grp": "Sport", "phase": "Phase", "episodes": "Episodes", "read": st.column_config.NumberColumn("Read", format="percent"),
+        "conservative": st.column_config.NumberColumn("Conservative", format="$%.2f"), "walk": st.column_config.NumberColumn(f"Walk ≤ ${cap}", format="$%.2f"),
+        "unread_guess": st.column_config.NumberColumn("Unread (guess)", format="$%.2f")})
+    with st.expander("Last 50 episodes"):
+        last = e.sort_values("ts", ascending=False).head(50).assign(when=lambda d: pd.to_datetime(d["ts"], unit="s", utc=True),
+                                                                     secs=lambda d: d["last_ts"] - d["first_ts"])
+        cols = ["when", *group, "title", "secs", "margin_reb", "read_status", "n_best", "best", "n_walk", "walk"]
+        st.dataframe(last[[c for c in cols if c in last.columns]], hide_index=True, width="stretch", column_config={
+            "when": st.column_config.DatetimeColumn("Seen (UTC)", format="MMM D HH:mm:ss"), "grp": "Sport", "phase": "Phase", "title": "Match",
+            "secs": st.column_config.NumberColumn("Lasted", format="%.0f s"), "margin_reb": st.column_config.NumberColumn("Margin / pair", format="$%.4f"),
+            "read_status": "Book read", "n_best": st.column_config.NumberColumn("At best", format="%.1f"),
+            "best": st.column_config.NumberColumn("Conservative", format="$%.3f"), "n_walk": st.column_config.NumberColumn("Walked", format="%.1f"),
+            "walk": st.column_config.NumberColumn("Walk profit", format="$%.3f")})
+
+
+# --------------------------------------------------------------------------
 # Overview
 # --------------------------------------------------------------------------
 
@@ -1650,6 +1839,7 @@ EXPERIMENTS = [
     ("Polymarket US gap: sell after 3 minutes", "Running", "quick"),
     ("Polymarket US gap: cut losers at 3 min, hold winners", "Running", "cut"),
     ("Polymarket US gap: hold to the end", "Running", "paper"),
+    ("Polymarket US gap before the match (paper)", "Running", "pre"),
     ("Kalshi lag bot, rule changes A and B", "Running", "Frozen Nov 23: skip sides under 50%, skip gaps over 3%. Verdict at 150 matches, with "
      "`lag_replay.py --forward` on the laptop. A pass is weak evidence."),
     ("Kalshi lag bot, real money", "Running", "real"),
@@ -1734,6 +1924,16 @@ def overview(orders: pd.DataFrame, beat: dict | None, last_quote: float | None, 
                 label, text = paper_verdict_line(pmus_paper.verdict(p["paper"], stat["started_ts"], time.time()))
                 q = pmus_paper.stats(p["paper"])
                 state, note = ("Running" if label == "Collecting" else label), f"{_cents(q['pnl'])} settled on {q['matches']} matches. {text}"
+        elif note == "pre":
+            if p is None or p.get("pre_start") is None:
+                state, note = "Not started", "No pre-match rows in this database yet."
+            else:
+                v = pmus_pre_paper.verdict(p["pre_paper"], p["pre_start"], time.time())
+                q = pmus_pre_paper.stats(p["pre_paper"])
+                state = "Running" if v["verdict"] == "collecting" else v["verdict"]
+                note = (f"{_cents(q['pnl'])} settled on {q['matches']} matches. " +
+                        (f"{v['matches']} of {v['next_look'] or pmus_pre_paper.LOOKS[-1]} settled matches to the next look, day {v['days']:.1f} of "
+                         f"{pmus_pre_paper.MAX_DAYS:.0f}." if v["verdict"] == "collecting" else f"Decided at the look at {v['look']} matches."))
         elif note == "real":
             note = "No orders here." if m is None else f"{_cents(m['total'])} on {m['matches']} matches. Stops for good if it falls back to the starting balance."
             state = "Paused" if m and m["paused"] else state
@@ -1776,7 +1976,7 @@ def _page(path: str, selected: list[str] | None) -> None:
         with timed("load_lag"):
             sessions, lag_trades, beat, shadow_orders = load_lag(lag_path, mtime)
             orders = load_live(lag_path, mtime)
-    home, money, lag_tab, us_tab, archive = st.tabs(["Overview", "Real money", "Lag bot", "Polymarket US", "Archive"])
+    home, money, lag_tab, us_tab, arb_tab, archive = st.tabs(["Overview", "Real money", "Lag bot", "Polymarket US", "Arbitrage", "Archive"])
     with home, timed("overview tab"):
         overview(orders, beat, float(sessions["last"].max()) if len(sessions) else None, pmus_db())
     with money, timed("real money tab"):
@@ -1798,6 +1998,8 @@ def _page(path: str, selected: list[str] | None) -> None:
                      load_marks=lambda tickers: load_lag_marks(lag_path, tuple(tickers), mtime), beat=beat)
     with us_tab, timed("polymarket us tab"):
         pmus_view(pmus_db())
+    with arb_tab, timed("arbitrage tab"):
+        arb_view(arb_db())
     with archive, timed("archive tab"):
         st.caption(f"The older odds-based tools, on the sidebar's database: `{Path(path).name}` · {trades['run_id'].nunique()} run(s) · "
                    f"{len(trades):,} paper trades. The sidebar's run filter applies here only.")

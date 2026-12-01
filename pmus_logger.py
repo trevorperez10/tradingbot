@@ -27,18 +27,21 @@ import requests
 
 import pmus_cut
 import pmus_paper
+import pmus_pre_paper
 import pmus_quick
 import pmus_score
 from lagtrader import ClobBooks, PolyQuote
 from matcher import EventResolver, SharpEvent
-from polymarket_client import ESPORTS_SERIES, GAMMA_BASE, MINOR_ESPORTS_SERIES, PolymarketClient
-from polymarket_us import MATCH_WINNER, POLY_US_BASE, parse_us_event
+from polymarket_client import DARTS_SERIES, ESPORTS_SERIES, GAMMA_BASE, MINOR_ESPORTS_SERIES, PolymarketClient
+from polymarket_us import MATCH_WINNER_TYPES, POLY_US_BASE, parse_us_event
 
 log = logging.getLogger(__name__)
 MAIN_GAMES = tuple(sorted(ESPORTS_SERIES))
 # Logged since Nov 27 2026 (the niche backtest's closest miss) but never part of the price rule, the paper, quick-sell or
 # cut-losers verdicts, or the dashboard's numbers for them: those were fixed for MAIN_GAMES. report() shows them apart.
-EXTRA_GAMES = tuple(sorted(MINOR_ESPORTS_SERIES))
+EXTRA_GAMES = tuple(sorted(MINOR_ESPORTS_SERIES)) + tuple(sorted(DARTS_SERIES))
+DARTS_GAMES = tuple(sorted(DARTS_SERIES))           # logged since Nov 30 2026; US lists them under /v2/sports/darts
+DARTS_EXTRA_AHEAD_S = 6 * 3600
 GAMES = MAIN_GAMES + EXTRA_GAMES
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pmus_matches (
@@ -54,6 +57,23 @@ CREATE INDEX IF NOT EXISTS idx_pmus_quotes ON pmus_quotes (cid, ts);
 CREATE INDEX IF NOT EXISTS idx_pmus_quotes_ts ON pmus_quotes (ts);
 CREATE TABLE IF NOT EXISTS pmus_sizes (
     ts REAL NOT NULL, cid TEXT NOT NULL, book_ts TEXT, bid REAL, bid_size REAL, ask REAL, ask_size REAL, bid_2c REAL, ask_2c REAL);
+-- Pre-match log (since Dec 1 2026; research/pmus_prematch.py passed its rule on history). Kept in their own tables so the
+-- frozen in-play rule, the paper accounts and the trader never see a pre-match row.
+CREATE TABLE IF NOT EXISTS pmus_pre_quotes (
+    ts REAL NOT NULL, g_ts REAL, cid TEXT NOT NULL, us_bid REAL, us_ask REAL, g_bid REAL, g_ask REAL);
+CREATE INDEX IF NOT EXISTS idx_pmus_pre_quotes ON pmus_pre_quotes (cid, ts);
+CREATE TABLE IF NOT EXISTS pmus_pre_sizes (
+    ts REAL NOT NULL, cid TEXT NOT NULL, book_ts TEXT, bid REAL, bid_size REAL, ask REAL, ask_size REAL, bid_2c REAL, ask_2c REAL);
+CREATE TABLE IF NOT EXISTS pmus_pre_signals (
+    cid TEXT NOT NULL, side INTEGER NOT NULL, ts REAL NOT NULL, fair REAL, ask REAL, edge REAL, filled INTEGER, fill_ts REAL,
+    fill_ask REAL, start_ts REAL);
+CREATE TABLE IF NOT EXISTS pmus_pre_done (cid TEXT PRIMARY KEY, ts REAL);   -- pre-match signals computed (final once started)
+CREATE TABLE IF NOT EXISTS pmus_pre_live (
+    cid TEXT NOT NULL, side INTEGER NOT NULL, ts REAL NOT NULL, price REAL, contracts INTEGER, cost REAL, fee REAL, full_cost REAL,
+    size_seen REAL, size_age REAL, status TEXT, result_ts REAL, payout REAL, pnl REAL, pnl_full REAL, start_ts REAL);
+CREATE TABLE IF NOT EXISTS pmus_pre_paper (
+    cid TEXT NOT NULL, side INTEGER NOT NULL, ts REAL NOT NULL, price REAL, contracts INTEGER, cost REAL, fee REAL, full_cost REAL,
+    size_seen REAL, size_age REAL, status TEXT, result_ts REAL, payout REAL, pnl REAL, pnl_full REAL, start_ts REAL);
 CREATE TABLE IF NOT EXISTS pmus_signals (
     cid TEXT NOT NULL, side INTEGER NOT NULL, ts REAL NOT NULL, fair REAL, ask REAL, cost REAL, edge REAL, filled INTEGER,
     fill_ts REAL, fill_ask REAL, fill_cost REAL, left10 REAL, left60 REAL, left300 REAL, result_ret REAL, start_ts REAL);
@@ -124,9 +144,60 @@ class PmusDB:
         with self.conn:
             self.conn.executemany("INSERT INTO pmus_quotes VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
 
-    def add_size(self, row: tuple) -> None:
+    def add_size(self, row: tuple, table: str = "pmus_sizes") -> None:
+        assert table in ("pmus_sizes", "pmus_pre_sizes")
         with self.conn:
-            self.conn.execute("INSERT INTO pmus_sizes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
+            self.conn.execute(f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
+
+    def add_pre_quotes(self, rows: Sequence[tuple]) -> None:
+        with self.conn:
+            self.conn.executemany("INSERT INTO pmus_pre_quotes VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+
+    def pre_start(self) -> float | None:
+        """Day 0 of the pre-match paper rule: the first pre-match row."""
+        r = self.conn.execute("SELECT MIN(ts) FROM pmus_pre_quotes").fetchone()
+        return r[0] if r else None
+
+    def score_pre(self, now: float, limit: int = 20) -> int:
+        """Pre-match signals for matches that have started (their pre-match rows are final), each once."""
+        todo = self.conn.execute(
+            "SELECT m.cid, m.side0, m.start_ts FROM pmus_matches m WHERE m.start_ts < ? AND m.game IN (%s) "
+            "AND NOT EXISTS (SELECT 1 FROM pmus_pre_done d WHERE d.cid = m.cid) "
+            "AND EXISTS (SELECT 1 FROM pmus_pre_quotes q WHERE q.cid = m.cid) LIMIT ?" % ",".join("?" * len(MAIN_GAMES)),
+            (now - 60, *MAIN_GAMES, limit)).fetchall()
+        for cid, side0, start in todo:
+            q = _numeric(pd.read_sql_query("SELECT ts, us_bid, us_ask, g_bid, g_ask FROM pmus_pre_quotes WHERE cid = ? ORDER BY ts",
+                                           self.conn, params=[cid]))
+            s = pmus_pre_paper.pre_signals(q, int(side0), start)
+            with self.conn:
+                if len(s):
+                    cols = list(s.columns)
+                    self.conn.executemany(f"INSERT INTO pmus_pre_signals (cid, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))})",
+                                          [(cid, *[None if pd.isna(v) else (v.item() if hasattr(v, "item") else v) for v in r])
+                                           for r in s.itertuples(index=False)])
+                self.conn.execute("INSERT INTO pmus_pre_done VALUES (?, ?)", (cid, now))
+        return len(todo)
+
+    def pre_signals(self) -> pd.DataFrame:
+        return _numeric(pd.read_sql_query("SELECT * FROM pmus_pre_signals", self.conn))
+
+    def rebuild_pre_paper(self) -> pd.DataFrame:
+        sizes = _numeric(pd.read_sql_query("SELECT * FROM pmus_pre_sizes", self.conn))
+        sig, ms = self.pre_signals(), self.matches()
+        t = pmus_pre_paper.ledger(sig, sizes, ms)
+        self._replace("pmus_pre_paper", pmus_paper.TRADE_COLS, t)
+        self._replace("pmus_pre_live", pmus_paper.TRADE_COLS, pmus_pre_paper.ledger_live(sig, sizes, ms))
+        return t
+
+    def pre_paper(self, live_sized: bool = False) -> pd.DataFrame:
+        table = "pmus_pre_live" if live_sized else "pmus_pre_paper"
+        return _numeric(pd.read_sql_query(f"SELECT p.*, m.game, m.title, m.name0, m.name1 FROM {table} p JOIN pmus_matches m USING (cid) "
+                                          "ORDER BY p.ts", self.conn))
+
+    def pre_quotes(self, since_ts: float = 0.0) -> pd.DataFrame:
+        return _numeric(pd.read_sql_query(
+            "SELECT q.*, m.game, m.title, m.side0, m.start_ts, m.result FROM pmus_pre_quotes q JOIN pmus_matches m USING (cid) "
+            "WHERE q.ts >= ? ORDER BY q.ts", self.conn, params=[since_ts]))
 
     def set_status(self, **s: Any) -> None:
         """One row. `started_ts` is the first time the logger ever ran on this DB: the fixed rule's day 0."""
@@ -268,14 +339,15 @@ class PmusDB:
     def awaiting_result(self, now: float, limit: int = 10) -> list[str]:
         """Matches quiet for 10 minutes or 4h past their start, with no result yet."""
         return [r[0] for r in self.conn.execute(
-            "SELECT m.cid FROM pmus_matches m WHERE m.result IS NULL AND m.start_ts < ? AND EXISTS (SELECT 1 FROM pmus_quotes q WHERE q.cid = m.cid) "
+            "SELECT m.cid FROM pmus_matches m WHERE m.result IS NULL AND m.start_ts < ? AND (EXISTS (SELECT 1 FROM pmus_quotes q WHERE q.cid = m.cid) "
+            "OR EXISTS (SELECT 1 FROM pmus_pre_quotes q WHERE q.cid = m.cid)) "
             "AND ((SELECT MAX(ts) FROM pmus_quotes q WHERE q.cid = m.cid AND q.live = 1) < ? OR m.start_ts < ?) "
             "AND m.start_ts > ? ORDER BY m.start_ts LIMIT ?", (now - 1800, now - 600, now - 4 * 3600, now - 7 * 86400, limit))]
 
 
 def top_quotes(event: dict[str, Any]) -> tuple[str, float | None, float | None] | None:
     """(market slug, best bid, best ask) of the match-winner market's long side in one event-list entry."""
-    m = next((m for m in event.get("markets") or [] if m.get("sportsMarketType") == MATCH_WINNER), None)
+    m = next((m for m in event.get("markets") or [] if m.get("sportsMarketType") in MATCH_WINNER_TYPES), None)
     if m is None:
         return None
     px = [float(v["value"]) if (v := m.get(k)) and v.get("value") not in (None, "") else None for k in ("bestBidQuote", "bestAskQuote")]
@@ -305,10 +377,14 @@ def gamma_result(market: dict[str, Any]) -> int | None:
 class PmusLogger:
     def __init__(self, db: PmusDB, poly: PolymarketClient, clob: ClobBooks, session: requests.Session | None = None,
                  poll_s: float = 1.5, refresh_s: float = 300.0, size_s: float = 30.0, ahead_s: float = 900.0, in_play_s: float = 4 * 3600.0,
+                 pre_ahead_s: float = 48 * 3600.0, pre_poll_s: float = 15.0,
                  wall: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep, resolver: EventResolver | None = None,
                  on_poll: Callable[[list[tuple], dict[str, dict]], None] | None = None):
         self.db, self.poly, self.clob, self.session = db, poly, clob, session or requests.Session()
         self.poll_s, self.refresh_s, self.size_s, self.ahead_s, self.in_play_s = poll_s, refresh_s, size_s, ahead_s, in_play_s
+        self.pre_ahead_s, self.pre_poll_s = pre_ahead_s, pre_poll_s     # pre-match log: link this far ahead, poll this often
+        self._pre_polled, self.pre_rows = -1e18, 0
+        self._pre_sized: dict[str, float] = {}
         self.wall, self.sleep, self.resolver = wall, sleep, resolver or EventResolver()
         self.on_poll = on_poll                # pmus_trader.py's decision hook: (this poll's rows, links); no order code here
         self.links: dict[str, dict] = {}      # US market slug -> match
@@ -335,13 +411,24 @@ class PmusLogger:
         """Link in-window global matches to Polymarket US match-winner markets (same matcher and safety rules as the bot)."""
         self._refreshed = self.wall()
         now = datetime.fromtimestamp(self.wall(), timezone.utc)
-        matches = self.poly.upcoming(list(GAMES), now, self.ahead_s, self.in_play_s)
-        events = []
-        for e in self._get("/v2/sports/esports/events", limit=100).get("events") or []:
+        others = [g for g in GAMES if g not in DARTS_GAMES]
+        # Linked up to pre_ahead_s ahead for the pre-match log; the in-play log still writes a row only once a match is
+        # live on US or past its global start (poll's `wanted`), so linking earlier changes nothing there.
+        matches = self.poly.upcoming(others, now, max(self.ahead_s, self.pre_ahead_s), self.in_play_s)
+        # Global lists darts hours later than Polymarket US does, so look further ahead for them (rows are still only
+        # logged once US shows the match live or past its start).
+        matches += self.poly.upcoming(list(DARTS_GAMES), now, self.ahead_s + DARTS_EXTRA_AHEAD_S, self.in_play_s)
+        events, us_start = [], {}
+        us = self._get("/v2/sports/esports/events", limit=100).get("events") or []
+        us += self._try(lambda: self._get("/v2/sports/darts/events", limit=100).get("events") or [], "darts events") or []
+        for e in us:
             game = str(e.get("slug") or "").split("-")[0]
             ke = parse_us_event(e, game) if game in GAMES else None
             if ke is not None:
                 events.append(ke)
+                if ke.start_time:
+                    for o in ke.outcomes:
+                        us_start[o.ticker.split(":")[1]] = ke.start_time.timestamp()
         by = {m.condition_id: m for m in matches}
         res = self.resolver.resolve([SharpEvent(m.condition_id, m.outcomes, m.start_time, m.league, m.game) for m in matches], events)
         links = {}
@@ -350,14 +437,17 @@ class PmusLogger:
             t0 = next(k.ticker for k in em.kalshi_markets() if k.outcome_index == 0)   # PMUS:<slug>:<side>
             slug, side = t0.split(":", 1)[1].rsplit(":", 1)
             links[slug] = {"cid": m.condition_id, "slug": slug, "game": m.game, "title": m.title, "name0": m.outcomes[0], "name1": m.outcomes[1],
-                           "side0": int(side), "start_ts": m.start_time.timestamp() if m.start_time else None, "tokens": m.token_ids}
-            self.db.upsert_match({k: v for k, v in links[slug].items() if k != "tokens"})
+                           "side0": int(side), "start_ts": m.start_time.timestamp() if m.start_time else None, "tokens": m.token_ids,
+                           "us_start_ts": us_start.get(slug)}
+            self.db.upsert_match({k: v for k, v in links[slug].items() if k not in ("tokens", "us_start_ts")})
         self.links = links
         log.info("linked %d of %d global matches to Polymarket US (%d US markets)", len(links), len(matches), len(events))
 
     def poll(self) -> int:
         """One row per linked match on the board: both venues' best prices, seconds apart at most."""
         events = self._get("/v2/sports/esports/events", limit=self.page).get("events") or []
+        if self._darts_due():                              # a second call only while a darts match is near or on
+            events += self._try(lambda: self._get("/v2/sports/darts/events", limit=50).get("events") or [], "darts events") or []
         ts = self.wall()
         self.polls += 1
         on_air = [bool(e.get("live")) and not e.get("ended") for e in events]
@@ -383,6 +473,50 @@ class PmusLogger:
         if self.on_poll is not None:
             self._try(lambda: self.on_poll(rows, self.links), "trader hook")
         return len(rows)
+
+    def poll_pre(self) -> int:
+        """Pre-match log: one row per linked esports match that US quotes and that hasn't started (not live on US, before
+        the global start), into pmus_pre_quotes. Every pre_poll_s; one US list call and one CLOB call. A pre-match gap
+        (the frozen rule's gap and price band, evaluated as if live) reads that match's book into pmus_pre_sizes, each
+        match at most every 10 min, at least 3s after any other book read."""
+        self._pre_polled = ts = self.wall()
+        events = self._get("/v2/sports/esports/events", limit=100).get("events") or []
+        seen = {}
+        for e in events:
+            tq = top_quotes(e)
+            m = self.links.get(tq[0]) if tq else None
+            if m is None or e.get("live") or e.get("ended") or m["start_ts"] is None or m["start_ts"] <= ts:
+                continue
+            seen[tq[0]] = (tq[1], tq[2])
+        if not seen:
+            self.pre_rows = 0
+            return 0
+        books = self.clob.books([t for s in seen for t in self.links[s]["tokens"]])
+        g_ts, rows = self.wall(), []
+        for s, (b, a) in seen.items():
+            m = self.links[s]
+            gb, ga = outcome0_book(*(books.get(t) for t in m["tokens"]))
+            rows.append((ts, g_ts, m["cid"], b, a, gb, ga))
+        self.db.add_pre_quotes(rows)
+        self.pre_rows = len(rows)
+        now = self.wall()
+        for s, (b, a) in seen.items():
+            m = self.links[s]
+            r = next(r for r in rows if r[2] == m["cid"])
+            if None in r[3:] or now - self._pre_sized.get(m["cid"], -1e18) < 600 or now - self._sized < 3:
+                continue
+            x = pd.DataFrame([dict(ts=ts, live=1, us_bid=r[3], us_ask=r[4], g_bid=r[5], g_ask=r[6])])
+            if len(pmus_score.match_signals(x, m["side0"], None, 0.0)):
+                self._pre_sized[m["cid"]] = self._sized = now
+                self._try(lambda: self.read_book(s, "pmus_pre_sizes"), "pre-match size")
+                break
+        return len(rows)
+
+    def _darts_due(self) -> bool:
+        now = self.wall()
+        # The venues' listed start times differ by hours for darts (US 09:40, global 13:10 for one match), so use the earlier.
+        first = lambda m: min(t for t in (m["start_ts"], m.get("us_start_ts"), float("inf")) if t is not None)
+        return any(m["game"] in DARTS_GAMES and first(m) <= now + 300 for m in self.links.values())
 
     def gap_size(self, rows: list[tuple], slugs: dict[str, str]) -> None:
         """A gap just appeared: read that match's book once for the size on offer (each match at most every 60s, one
@@ -411,20 +545,21 @@ class PmusLogger:
     def sample_size(self) -> None:
         """Order sizes from one (cached, rate-limited) book. Kept with the book's own timestamp."""
         self._sized = self.wall()
-        slugs = sorted(self.links)
+        now = self.wall()
+        slugs = sorted(s for s, m in self.links.items() if (m["start_ts"] or 0) <= now + self.ahead_s)   # as before pre-match linking
         if not slugs or not self.live:
             return
         self._size_i += 1
         self.read_book(slugs[(self._size_i - 1) % len(slugs)])
 
-    def read_book(self, s: str) -> None:
+    def read_book(self, s: str, table: str = "pmus_sizes") -> None:
         d = self._get(f"/v1/markets/{s}/book")
         d = d.get("marketData") or d
         lv = lambda rows: [(float(r["px"]["value"]), float(r["qty"])) for r in rows or []]
         bids, asks = sorted(lv(d.get("bids")), reverse=True), sorted(lv(d.get("offers")))
         near = lambda rows: sum(q for p, q in rows if abs(p - rows[0][0]) <= 0.02 + 1e-9) if rows else None
         self.db.add_size((self.wall(), self.links[s]["cid"], d.get("transactTime"), *(bids[0] if bids else (None, None)),
-                          *(asks[0] if asks else (None, None)), near(bids), near(asks)))
+                          *(asks[0] if asks else (None, None)), near(bids), near(asks)), table)
 
     def housekeeping(self) -> None:
         now = self.wall()
@@ -439,6 +574,9 @@ class PmusLogger:
         for cid in self.db.due_for_scoring(now):
             self.db.score(cid, now)
             changed += 1
+        pre = self.db.score_pre(now)
+        if changed or pre:
+            self.db.rebuild_pre_paper()
         if changed:
             self.db.rebuild_paper()
             self.db.rebuild_quick()
@@ -470,6 +608,9 @@ class PmusLogger:
                     self._try(self.refresh, "refresh")
                 if self.links:
                     self._try(self.poll, "poll")
+                if self.links and t - self._pre_polled >= self.pre_poll_s and t >= self.pause_until:
+                    self._pre_polled = t
+                    self._try(self.poll_pre, "pre-match poll")
                 if t - self._sized >= self.size_s:
                     self._sized = t
                     self._try(self.sample_size, "size sample")
@@ -516,14 +657,32 @@ def report(db: PmusDB, now: float) -> str:
         out.append(f"cut-losers account: {len(t)} trades, {(t['status'] == 'sold').sum()} cut, {(t['status'] == 'held').sum()} held to the result, "
                    f"{(t['status'] == 'open').sum()} open, P&L ${q['pnl']:+,.2f} on {q['matches']} matches" +
                    (f" (ROI {q['roi']:+.1%} +/- {q['se']:.1%})" if q["matches"] > 1 else "") + f", verdict: {v['verdict']}")
-    x = db.signals(extra=True)
-    if len(x):
-        p, r = pmus_score.pooled(x, "left60"), pmus_score.pooled(x, "result_ret")
-        out.append(f"minor esports ({'/'.join(EXTRA_GAMES)}; in no verdict): {len(x)} signals on {x['cid'].nunique()} matches"
-                   + (f", value left 60s {p['mean']:+.2%} +/- {p['se']:.2%} on {p['matches']} matches" if p["matches"] else "")
-                   + (f", held to the result {r['mean']:+.2%} +/- {r['se']:.2%} on {r['matches']} matches" if r["matches"] else ""))
-    else:
-        out.append(f"minor esports ({'/'.join(EXTRA_GAMES)}; in no verdict): no signals yet")
+    xa = db.signals(extra=True)
+    for label, games in (("minor esports", tuple(sorted(MINOR_ESPORTS_SERIES))), ("darts", DARTS_GAMES)):
+        x = xa[xa["game"].isin(games)] if len(xa) else xa
+        if len(x):
+            p, r = pmus_score.pooled(x, "left60"), pmus_score.pooled(x, "result_ret")
+            out.append(f"{label} ({'/'.join(games)}; in no verdict): {len(x)} signals on {x['cid'].nunique()} matches"
+                       + (f", value left 60s {p['mean']:+.2%} +/- {p['se']:.2%} on {p['matches']} matches" if p["matches"] else "")
+                       + (f", held to the result {r['mean']:+.2%} +/- {r['se']:.2%} on {r['matches']} matches" if r["matches"] else ""))
+        else:
+            out.append(f"{label} ({'/'.join(games)}; in no verdict): no signals yet")
+    n, m, t0 = db.conn.execute("SELECT COUNT(*), COUNT(DISTINCT cid), MIN(ts) FROM pmus_pre_quotes").fetchone()
+    k = db.conn.execute("SELECT COUNT(*) FROM pmus_pre_sizes").fetchone()[0]
+    out.append(f"pre-match log (since {datetime.fromtimestamp(t0, timezone.utc):%b %d %H:%M} UTC; rule in pmus_pre_paper.py): "
+               f"{n:,} rows on {m} matches, {k} book reads" if n else "pre-match log: no rows yet")
+    if n:
+        t = db.pre_paper()
+        v, q = pmus_pre_paper.verdict(t, db.pre_start(), now), pmus_pre_paper.stats(t)
+        out.append(f"pre-match paper account: {len(t)} trades, ${t['cost'].sum():,.2f} bought, settled P&L ${q['pnl']:+,.2f} on {q['matches']} matches"
+                   + (f" (ROI {q['roi']:+.1%} +/- {q['se']:.1%})" if q["matches"] > 1 else "") + f", verdict: {v['verdict']}"
+                   + (f" (next look at {v['next_look']} settled matches)" if v["verdict"] == "collecting" and v["next_look"] else ""))
+        t1 = db.pre_paper(live_sized=True)
+        q1 = pmus_pre_paper.stats(t1)
+        out.append(f"pre-match, sized like the live trader (1% of ${pmus_pre_paper.LIVE_BANKROLL:.0f} per match; not a verdict): {len(t1)} trades, "
+                   f"${t1['cost'].sum():,.2f} bought, settled P&L ${q1['pnl']:+,.2f} on {q1['matches']} matches"
+                   + (f" (ROI {q1['roi']:+.1%} +/- {q1['se']:.1%})" if q1["matches"] > 1 else "")
+                   + f", max drawdown {pmus_pre_paper.max_drawdown(t1):.1%}")
     return "\n".join(out)
 
 

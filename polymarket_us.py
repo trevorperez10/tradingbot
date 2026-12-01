@@ -47,6 +47,7 @@ POLY_US_LEAGUES = {"cs2": "cs2", "lol": "lol", "dota2": "dota2"}  # game -> leag
 POLY_US_TAKER_FEE_RATE = 0.095          # tier 1, < $10k trailing 30-day taker volume
 TICKER_PREFIX = "PMUS:"                 # PMUS:<market slug>:<side>, side 0 = long, 1 = short
 MATCH_WINNER = "esports_match_winner"
+MATCH_WINNER_TYPES = (MATCH_WINNER, "darts_match_winner")    # one instrument per match, long = first player/team
 
 
 def side_ticker(market_slug: str, side: int) -> str:
@@ -62,7 +63,7 @@ def split_ticker(ticker: str) -> tuple[str, int]:
 
 def parse_us_event(event: dict[str, Any], game: str) -> KalshiEvent | None:
     """The match-winner market as a two-outcome KalshiEvent (outcome 0 = long side)."""
-    market = next((m for m in event.get("markets") or [] if m.get("sportsMarketType") == MATCH_WINNER), None)
+    market = next((m for m in event.get("markets") or [] if m.get("sportsMarketType") in MATCH_WINNER_TYPES), None)
     if market is None or market.get("closed"):
         return None
     sides = sorted(market.get("marketSides") or [], key=lambda s: not s.get("long"))

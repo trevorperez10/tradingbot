@@ -105,7 +105,7 @@ def app(monkeypatch, path):
     return AppTest.from_file(str(Path(__file__).parent.parent / "dashboard.py"), default_timeout=60).run()
 
 
-TABS = ["Overview", "Real money", "Lag bot", "Polymarket US", "Archive", "Performance", "Trades", "Kalshi vs books", "Live feed",
+TABS = ["Overview", "Real money", "Lag bot", "Polymarket US", "Arbitrage", "Archive", "Performance", "Trades", "Kalshi vs books", "Live feed",
         "Coverage & matcher"]
 
 
@@ -132,7 +132,7 @@ def test_dashboard_latest_run_filter(monkeypatch, populated_db):
     at = app(monkeypatch, populated_db)
     at.sidebar.radio[0].set_value("Latest").run()
     assert not at.exception
-    assert "1 run(s)" in at.caption[0].value
+    assert any("1 run(s)" in c.value for c in at.caption)                       # the Archive caption
 
 
 def test_dashboard_runs_simulation(monkeypatch, tmp_path):
@@ -664,6 +664,57 @@ def test_real_money_counts_only_the_current_stage(monkeypatch, tmp_path):
     live = next(d.value for d in at.dataframe if "limit_cost" in d.value.columns)
     assert list(live["slug"]) == ["aec-cs2-new"]
 
+def arb_file(path, now):
+    import sqlite3
+    import arb_logger
+    con = sqlite3.connect(path)
+    con.executescript(arb_logger.SCHEMA)
+    rows = [  # (ts, grp, phase, k_side, read_status, margin_reb, margin_full, n_best, profit_best_reb, profit_best_full, n_walk, profit_walk_reb, profit_walk_full)
+        (now - 7200, "esports", "in_play", "yes", "ok", .010, .005, 50, .50, .25, 300, 2.40, 1.20),   # best 50 x .01; walk capped at $100: 100 x .008 = $0.80
+        (now - 7200, "esports", "in_play", "no", "ok", .009, .004, 20, .18, .08, 300, 2.10, 1.00),    # same US leg and time: deduped away
+        (now - 3600, "tennis", "pre_match", "yes", "ok", .004, -.001, 5, -.01, -.03, 5, -.01, -.03),  # gone by the read: nothing
+        (now - 600, "nba", "in_play", "yes", "rate", .006, .002, None, None, None, None, None, None),  # unread: 3 x .006 guess
+    ]
+    for i, (ts, grp, phase, side, st_, mr, mf, nb, pb, pbf, nw, pw, pf) in enumerate(rows):
+        ev = "ev0" if i < 2 else f"ev{i}"
+        con.execute("INSERT INTO arb_eps (grp, us_event, title, k_ticker, k_side, us_market, us_leg, phase, first_ts, ts, last_ts, ticks, "
+                    "margin_reb, margin_full, read_status, n_best, profit_best_reb, profit_best_full, n_walk, profit_walk_reb, profit_walk_full) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (grp, ev, f"A{i} vs B{i}", f"K-{i}", side, f"m-{ev}", "long_ask", phase, ts - 2, ts, ts + 10, 5, mr, mf, st_, nb, pb, pbf, nw, pw, pf))
+    con.executemany("INSERT INTO arb_status (k, v) VALUES (?, ?)", [("updated_ts", now), ("linked", 4)])
+    con.commit()
+    con.close()
+
+
+def test_arbitrage_tab_simulates_a_bot(monkeypatch, tmp_path):
+    import time as _time
+    lag_db(str(tmp_path / "lag.db"))
+    arb_file(str(tmp_path / "arb.db"), _time.time())
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception and "Arbitrage" in [t.label for t in at.tabs]
+    m = {x.label: x.value for x in at.metric}
+    # best 50 x .01 = .50; walk: those 50, then 50 more at the deeper average (2.40 - .50) / 250 = .0076 -> .88
+    assert m["Conservative (best prices only)"] == "+$0.50" and m["Walking the books (≤ $100 an episode)"] == "+$0.88"
+    assert m["Unread episodes (3-contract guess)"] == "+$0.02" and m["Episodes"] == "3"                # 4 rows, 1 deduped
+    by = next(d.value for d in at.dataframe if "conservative" in d.value.columns and "grp" in d.value.columns and "day" not in d.value.columns)
+    assert set(by["grp"]) == {"esports", "tennis", "nba"}
+    at.select_slider(key="arb_cap").set_value(25).run()                                       # $25 an episode caps both estimates
+    m = {x.label: x.value for x in at.metric}
+    assert m["Conservative (best prices only)"] == "+$0.25" and m["Walking the books (≤ $25 an episode)"] == "+$0.25"
+    assert any("Logging" in s.value and "4 matches linked" in s.value for s in at.success)
+    assert {Path(o).name for o in at.sidebar.selectbox[0].options} == {"lag.db"}          # the arb log isn't a trade database
+
+def test_arbitrage_tab_warns_when_the_logger_fails(monkeypatch, tmp_path):
+    import sqlite3
+    import time as _time
+    lag_db(str(tmp_path / "lag.db"))
+    arb_file(str(tmp_path / "arb.db"), _time.time())
+    con = sqlite3.connect(str(tmp_path / "arb.db"))
+    con.executemany("INSERT INTO arb_status (k, v) VALUES (?, ?)", [("ticks", 1258), ("errors", 6527)])
+    con.commit(); con.close()
+    at = app(monkeypatch, str(tmp_path / "lag.db"))
+    assert not at.exception and any("failing" in e.value for e in at.error)
+
 def test_quote_window_tops_up_and_trims(tmp_path):
     import dashboard
     path = str(tmp_path / "w.db")
@@ -690,3 +741,4 @@ def test_dashboard_metrics_for_the_trader():
     assert m["orders"] == 3 and m["filled"] == 2 and m["total"] == -1.0 and m["roi"] == pytest.approx(-0.1)
     assert m["to_stop"] == pytest.approx(T.PmusLimits().max_total_loss) and m["blocked"] == {"match cap": 1}   # sent before the stage: not counted
     assert D.pmus_trader_metrics(o, "shadow") is None
+

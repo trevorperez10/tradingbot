@@ -8,6 +8,7 @@ WorkingDirectory=/opt/tradingbot
 Environment=DASHBOARD_DB=/var/lib/tradingbot/lag_trades.db
 Environment=DASHBOARD_READONLY=1
 Environment=DASHBOARD_PMUS_DB=/var/lib/tradingbot/pmus.db
+Environment=DASHBOARD_ARB_DB=/var/lib/tradingbot/arb.db
 # 127.0.0.1 only: nothing is exposed to the internet. Reach it with
 #   ssh -N -L 8501:127.0.0.1:8501 root@HOST   then open http://localhost:8501
 ExecStart=/opt/tradingbot/.venv/bin/streamlit run dashboard.py --server.address 127.0.0.1 --server.port 8501 \

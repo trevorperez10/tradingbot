@@ -67,12 +67,14 @@ def size_at(book: pd.DataFrame | None, side: int, side0: int, price: float, ts: 
 
 
 def ledger(signals: pd.DataFrame, sizes: pd.DataFrame, matches: pd.DataFrame, bankroll: float = BANKROLL,
-           one_side: bool = False) -> pd.DataFrame:
+           one_side: bool = False, fee_for=None) -> pd.DataFrame:
     """The account's trades in time order. `matches`: cid, side0, result, result_ts.
 
     one_side=True (added Nov 27 2026, beside the frozen account, which keeps one_side=False): Polymarket US holds one side
     of a market at a time (buying the other team nets the position down), so a fill on the team we don't hold is skipped
-    while we still hold the other one, as pmus_trader.py does. Everything else is the same."""
+    while we still hold the other one, as pmus_trader.py does. Everything else is the same.
+
+    fee_for (added Dec 1 2026 for pmus_pre_paper.py; None keeps this account's frozen rebated fee): fill time -> fee rate."""
     fills = signals[signals["filled"] == 1].sort_values("fill_ts", kind="stable")
     info = matches.drop_duplicates("cid").set_index("cid")
     by = usable_sizes(sizes)
@@ -91,7 +93,7 @@ def ledger(signals: pd.DataFrame, sizes: pd.DataFrame, matches: pd.DataFrame, ba
         m, price = info.loc[cid], f["fill_ask"]
         seen, age = size_at(by.get(cid), int(f["side"]), int(m["side0"]), price, t)
         want = FALLBACK if seen is None else min(int(seen), MAX_CONTRACTS)
-        each = float(pmus_score.cost_of(price))
+        each = float(pmus_score.cost_of(price) if fee_for is None else pmus_score.cost_of(price, fee_for(t)))
         n = min(want, int(max(cash, 0.0) / each + 1e-9), int(max(MATCH_CAP - open_cost.get(cid, 0.0), 0.0) / each + 1e-9))
         if n < 1:
             continue

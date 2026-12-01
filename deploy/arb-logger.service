@@ -1,0 +1,25 @@
+[Unit]
+Description=Kalshi + Polymarket US arbitrage depth log (arb_logger.py): esports + other sports, pre-match and in-play, read-only
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+# Public data only, no keys, no orders. Reads pmus.db read-only (the price logger's book reads and 429 count), writes only arb.db.
+# Polymarket US ~3 calls/s at most, one book read every 6s at most; Kalshi calls >= 0.5s apart and paused when its
+# rate-limit headers show under half the budget left (the lag bot shares this IP). Any 429 pauses us, not them.
+ExecStart=/opt/tradingbot/.venv/bin/python -u arb_logger.py --seconds 86400 --db /var/lib/tradingbot/arb.db --pmus-db /var/lib/tradingbot/pmus.db
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+# The trading bots come first.
+Nice=10
+MemoryMax=300M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

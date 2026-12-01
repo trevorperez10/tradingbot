@@ -43,7 +43,11 @@ TENNIS_SERIES = {"atp": 10365, "wta": 10366}
 # Smaller esports titles (Gamma /sports codes r6siege, ow, rl, codmw; checked Nov 2026). Only the Polymarket US logger
 # reads them, and it keeps them out of every frozen verdict. The keys match Polymarket US slug prefixes.
 MINOR_ESPORTS_SERIES = {"r6": 10432, "ow": 10430, "rl": 10433, "cod": 10427}
-POLY_SERIES = ESPORTS_SERIES | TENNIS_SERIES | MINOR_ESPORTS_SERIES
+# Darts (Gamma /sports "darts": series 12754 = PDC events, 12755 = the Modus Super Series; moneyline markets, checked
+# Nov 30 2026). Logged by the Polymarket US logger only, like the minor esports: the one other group that fit the
+# "global leads, US catches up" pattern (research/pmus_why_esports.py).
+DARTS_SERIES = {"pdcdarts": 12754, "modus": 12755}
+POLY_SERIES = ESPORTS_SERIES | TENNIS_SERIES | MINOR_ESPORTS_SERIES | DARTS_SERIES
 GAMMA_PAGE = 100          # Gamma caps `limit` at 100
 GAMMA_MAX_OFFSET = 2000   # larger offsets return 422
 TRADES_PAGE = 1000        # Data API maximum
