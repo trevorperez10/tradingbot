@@ -1,0 +1,26 @@
+[Unit]
+Description=Sub-second Polymarket US + global Polymarket log for the resting-order test (mm_logger.py), read-only
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+# Two market-data WebSockets, no order code. The Polymarket US markets socket needs the user's API key in its handshake
+# (read-only use, like pmus-tax-ledger); without /etc/tradingbot/pmus.env the service fails to start and nothing else
+# is affected. Reads pmus.db read-only for the links, writes only mm.db. Ends after a day and restarts.
+EnvironmentFile=/etc/tradingbot/pmus.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u mm_logger.py --seconds 86400 --db /var/lib/tradingbot/mm.db --pmus-db /var/lib/tradingbot/pmus.db
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+# The trading bots come first.
+Nice=10
+MemoryMax=300M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

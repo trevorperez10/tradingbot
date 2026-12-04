@@ -3,6 +3,8 @@
     streamlit run dashboard.py
     DASHBOARD_DB=seeds_50.db streamlit run dashboard.py
     DASHBOARD_PMUS_DB=/var/lib/tradingbot/pmus.db ...   # the Polymarket US tab's DB (default: ./pmus*.db)
+    DASHBOARD_MM_DB=/var/lib/tradingbot/mm.db ...       # the Maker test tab's DB (default: ./mm*.db)
+    DASHBOARD_MMK_DB=/var/lib/tradingbot/mmk.db ...     # its Kalshi-anchored section (default: ./mmk*.db)
 
 Tabs: Overview (is everything running, real money, experiments), Real money, Lag bot (the Kalshi paper bot),
 Polymarket US (pmus_logger.py), Archive (the older odds-based tools). Reads SQLite directly.
@@ -29,6 +31,8 @@ import engine
 import lagtrader
 import metrics
 import paper_trader
+import mm_sim
+import mmk_sim
 import pmus_cut
 import pmus_paper
 import pmus_pre_paper
@@ -142,7 +146,8 @@ def load_lag_marks(path: str, tickers: tuple[str, ...], mtime: float) -> pd.Data
 def trade_dbs() -> list[str]:
     """Database files the sidebar and the Lag bot tab may open. The tennis test is retired and the Polymarket US
     logger has its own format and tab."""
-    return [f for f in sorted(glob.glob("*.db")) if not any(x in Path(f).name for x in ("tennis", "pmus", "arb"))]
+    return [f for f in sorted(glob.glob("*.db")) if not any(x in Path(f).name for x in ("tennis", "pmus", "arb"))
+            and not Path(f).name.startswith("mm")]
 
 
 def lag_db(selected: str) -> str | None:
@@ -1832,9 +1837,258 @@ def arb_view(path: str | None) -> None:
 # Overview
 # --------------------------------------------------------------------------
 
+
+# --------------------------------------------------------------------------
+# Maker test (mm_logger.py + mm_sim.py): resting bids on Polymarket US, pulled when global moves
+# --------------------------------------------------------------------------
+
+def mm_db() -> str | None:
+    env = os.environ.get("DASHBOARD_MM_DB")
+    if env:
+        return env if os.path.exists(env) else None
+    found = [p for p in glob.glob("mm*.db") if os.path.exists(p) and not os.path.basename(p).startswith("mmk")]
+    return max(found, key=db_mtime) if found else None
+
+
+def mmk_db() -> str | None:
+    env = os.environ.get("DASHBOARD_MMK_DB")
+    if env:
+        return env if os.path.exists(env) else None
+    found = [p for p in glob.glob("mmk*.db") if os.path.exists(p)]
+    return max(found, key=db_mtime) if found else None
+
+
+@st.cache_data(ttl=30, show_spinner=False, max_entries=2)
+def load_mmk(path: str, mtime: float) -> dict:
+    """Kalshi-anchored maker log health plus stored cells (mk_fills, written hourly by `mmk_sim.py --update`)."""
+    out: dict = {"status": None, "start": None, "links": {}, "day": {}, "scored": 0, "cells": {}, "control": {}}
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "mm_status" not in tables or "mk_links" not in tables:
+            return out
+        row = con.execute("SELECT started_ts, updated_ts, links, errors FROM mm_status WHERE id = 1").fetchone()
+        if row:
+            out["status"] = dict(zip(("started_ts", "updated_ts", "links", "errors"), row))
+        out["start"] = con.execute("SELECT MIN(ts) FROM mm_conn").fetchone()[0]
+        since = time.time() - 86400
+        out["day"] = {t: con.execute(f"SELECT COUNT(*) FROM {t} WHERE ts >= ?", (since,)).fetchone()[0] for t in ("mk_k", "mm_us_trades")}
+        out["links"] = dict(con.execute("SELECT grp, COUNT(*) FROM mk_links WHERE seen_ts >= ? GROUP BY grp", (since,)).fetchall())
+        out["scored"] = con.execute("SELECT COUNT(*) FROM mk_scored").fetchone()[0] if "mk_scored" in tables else 0
+    finally:
+        con.close()
+    out["cells"] = mmk_sim.stored_cells(path)
+    out["control"] = mmk_sim.stored_cells(path, control=True)
+    out["two"] = mmk_sim.stored_cells(path, two_sided=True)
+    return out
+
+
+def mmk_view(path: str | None) -> None:
+    st.subheader("Same test priced off Kalshi (tennis, US sports, soccer; simulated, nothing traded)")
+    st.caption("Outside esports Kalshi leads Polymarket US, so here the bid rests K under Kalshi's mid (books read every ~1s in "
+               "play, 5s before; only when Kalshi's spread is 4c or less) and moves LAT after each Kalshi change. Same fill engine, "
+               "sizes and pass bar as above (`mmk_logger.py` + `mmk_sim.py`, rule fixed Dec 3 2026 before the first row). The verdict "
+               "counts every sport except esports; esports is shown as a control, where global, not Kalshi, leads.")
+    if path is None:
+        st.info("No Kalshi-anchored log here. The server writes `/var/lib/tradingbot/mmk.db` (set `DASHBOARD_MMK_DB`).")
+        return
+    d = load_mmk(path, db_mtime(path))
+    stat = d["status"]
+    if stat is None:
+        st.info("The Kalshi-anchored logger hasn't written to this database yet.")
+        return
+    age = time.time() - float(stat["updated_ts"] or 0)
+    if age <= STALE_AFTER_S:
+        st.success(f"Logging · checked in {age:.0f}s ago · {int(stat['links'] or 0)} US markets linked · last 24h: "
+                   f"{d['day'].get('mm_us_trades', 0):,} US trades, {d['day'].get('mk_k', 0):,} Kalshi price changes · "
+                   + ", ".join(f"{g} {n}" for g, n in sorted(d["links"].items()))
+                   + (f" · {int(stat['errors'])} errors" if stat["errors"] else ""))
+    else:
+        st.warning(f"The Kalshi-anchored logger isn't reporting (last seen {age / 60:.0f} min ago). See `journalctl -u mmk-logger`.")
+    v = mmk_sim.verdict(d["cells"], d["start"] or float(stat["started_ts"]), time.time())
+    row = st.container(horizontal=True, gap="medium")
+    row.metric("Verdict", {"collecting": "Collecting"}.get(v["verdict"], v["verdict"]),
+               f"day {v['days']:.1f} · looks on days {', '.join(str(x) for x in mmk_sim.LOOK_DAYS)}", delta_color="off", delta_arrow="off")
+    row.metric(f"Events with fills at {mmk_sim.PRIMARY_LAT}s", f"{v['matches']}",
+               f"{mmk_sim.MIN_FIRST_LOOK} needed for the day-{mmk_sim.LOOK_DAYS[0]} look", delta_color="off", delta_arrow="off")
+    row.metric("Settled US markets scored", f"{d['scored']}", "hourly", delta_color="off", delta_arrow="off")
+    rows = []
+    for label, cells in (("Kalshi leads", d["cells"]), ("Esports (control)", d["control"])):
+        for (k, lat), f in cells.items():
+            s = mm_sim.cell_stats(f)
+            r = {"Group": label, "K": f"{k * 100:.0f}c", "LAT (s)": lat, "Events": s["matches"], "Fills": s["fills"],
+                 "Bought": None, "Held P&L": None, "Held ROI": None, "± (by event)": None, **{f"Markout {x}s": None for x in mmk_sim.HORIZONS}}
+            if s["matches"]:
+                h = s["held"]
+                r.update({"Bought": h["cost"], "Held P&L": h["pnl"], "Held ROI": h["roi"], "± (by event)": h["se"],
+                          **{f"Markout {x}s": s[f"mark{x}"]["roi"] for x in mmk_sim.HORIZONS}})
+            rows.append(r)
+    pct = st.column_config.NumberColumn(format="percent")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+        "Bought": st.column_config.NumberColumn(format="dollar"), "Held P&L": st.column_config.NumberColumn(format="dollar"),
+        "Held ROI": pct, "± (by event)": pct, **{f"Markout {x}s": pct for x in mmk_sim.HORIZONS}})
+    st.caption("Markout = Kalshi's mid that many seconds after the fill minus the price paid, over cost. In-sample until the first look.")
+    st.markdown("**Two-sided version (classic market making)**: both teams bid at once all the time (the bid for one team is "
+                "the offer on the other), so a fill on each side is a round trip that locks the spread whoever wins. Inventory "
+                f"capped at {mmk_sim.MAX_NET} contracts net, no 35% floor. Its own rule (fixed Dec 3 2026 before any result) and verdict.")
+    v2 = mmk_sim.verdict(d["two"], d["start"] or float(stat["started_ts"]), time.time())
+    rows2 = []
+    for (k, lat), f in d["two"].items():
+        s = mm_sim.cell_stats(f)
+        rt = mmk_sim.round_trips(f)
+        r = {"K": f"{k * 100:.0f}c", "LAT (s)": lat, "Events": s["matches"], "Fills": s["fills"], "Matched": None,
+             "Held P&L": None, "Held ROI": None, "± (by event)": None, "Round-trip P&L": None, "Leftover P&L": None, "Markout 300s": None}
+        if s["matches"]:
+            h = s["held"]
+            r.update({"Matched": rt["matched_share"], "Held P&L": h["pnl"], "Held ROI": h["roi"], "± (by event)": h["se"],
+                      "Round-trip P&L": rt["matched_pnl"], "Leftover P&L": rt["leftover_pnl"], "Markout 300s": s["mark300"]["roi"]})
+        rows2.append(r)
+    dol = st.column_config.NumberColumn(format="dollar")
+    st.dataframe(pd.DataFrame(rows2), hide_index=True, width="stretch", column_config={
+        "Matched": pct, "Held P&L": dol, "Held ROI": pct, "± (by event)": pct, "Round-trip P&L": dol, "Leftover P&L": dol,
+        "Markout 300s": pct})
+    st.caption(f"Two-sided verdict: {v2['verdict'].lower()} (day {v2['days']:.1f}, {v2['matches']} events with fills at "
+               f"{mmk_sim.PRIMARY_LAT}s). Matched = share of contracts paired into round trips; Leftover = the inventory held to the result.")
+
+
+@st.cache_data(ttl=30, show_spinner=False, max_entries=2)
+def load_mm(path: str, mtime: float) -> dict:
+    """Logger health plus every stored cell (mm_fills, written hourly by `mm_sim.py --update`). Never runs the simulation."""
+    out: dict = {"status": None, "start": None, "drops": 0, "day": {}, "delay_g": None, "delay_us": None, "scored": 0, "cells": {}}
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "mm_status" not in tables:
+            return out
+        row = con.execute("SELECT started_ts, updated_ts, links, g_msgs, us_msgs, errors FROM mm_status WHERE id = 1").fetchone()
+        if row:
+            out["status"] = dict(zip(("started_ts", "updated_ts", "links", "g_msgs", "us_msgs", "errors"), row))
+        out["start"] = con.execute("SELECT MIN(ts) FROM mm_conn").fetchone()[0]
+        out["drops"] = con.execute("SELECT COUNT(*) FROM mm_conn WHERE up = 0 AND note NOT IN ('links changed', 'stop')").fetchone()[0]
+        since = time.time() - 86400
+        out["day"] = {t: con.execute(f"SELECT COUNT(*) FROM {t} WHERE ts >= ?", (since,)).fetchone()[0] for t in ("mm_g", "mm_us", "mm_us_trades")}
+        out["day"]["markets"] = con.execute("SELECT COUNT(DISTINCT slug) FROM mm_us_trades WHERE ts >= ?", (since,)).fetchone()[0]
+        med = lambda xs: sorted(xs)[len(xs) // 2] if xs else None
+        out["delay_g"] = med([r[0] for r in con.execute("SELECT ts - ex_ts FROM mm_g_trades WHERE ex_ts IS NOT NULL ORDER BY rowid DESC LIMIT 2000")])
+        out["delay_us"] = med([r[0] for r in con.execute("SELECT ts - ex_ts FROM mm_us_trades WHERE ex_ts IS NOT NULL ORDER BY rowid DESC LIMIT 2000")])
+    finally:
+        con.close()
+    out["scored"] = mm_sim.scored_matches(path)
+    out["cells"] = mm_sim.stored_cells(path)
+    out["pending"] = mm_sim.stored_pending(path)
+    return out
+
+
+def mm_view(path: str | None) -> None:
+    st.subheader("Resting orders on Polymarket US (simulated, nothing traded)")
+    st.caption("A bid rests on Polymarket US a few cents (K) under global Polymarket's price for each side global rates at 35% or "
+               "more, and is moved or pulled LAT seconds after global's price changes. It fills only after the size already "
+               "waiting at that price has traded, or when a trade goes through it; 10 contracts a quote, 50 a team, one team per "
+               "match, no maker fee, held to the result. Logged read-only to the millisecond by `mm_logger.py`; matches are scored "
+               "once settled, hourly, by `mm_sim.py`. The rule was fixed before the first row (Dec 2 2026); the verdict uses LAT 0.25s.")
+    if path is None:
+        st.info("No maker-test log here. The server writes `/var/lib/tradingbot/mm.db` (set `DASHBOARD_MM_DB`).")
+        return
+    d = load_mm(path, db_mtime(path))
+    stat = d["status"]
+    if stat is None:
+        st.info("The maker-test logger hasn't written to this database yet.")
+        return
+    age = time.time() - float(stat["updated_ts"] or 0)
+    delay = lambda x: "–" if x is None else f"{x * 1000:.0f} ms"
+    if age <= STALE_AFTER_S:
+        st.success(f"Logging · checked in {age:.0f}s ago · {int(stat['links'] or 0)} matches linked · last 24h: "
+                   f"{d['day'].get('mm_us_trades', 0):,} US trades on {d['day'].get('markets', 0)} markets, "
+                   f"{d['day'].get('mm_g', 0):,} global price changes · feed delay global {delay(d['delay_g'])}, US {delay(d['delay_us'])}"
+                   + (f" · {d['drops']} dropped connections" if d["drops"] else "") + (f" · {int(stat['errors'])} errors" if stat["errors"] else ""))
+    else:
+        st.warning(f"The maker-test logger isn't reporting (last seen {age / 60:.0f} min ago). See `journalctl -u mm-logger` on the server.")
+    start = d["start"] or float(stat["started_ts"])
+    cells = d["cells"]
+    v = mm_sim.verdict(cells, start, time.time())
+    prim = {k: mm_sim.cell_stats(cells.get((k, mm_sim.PRIMARY_LAT), pd.DataFrame())) for k in mm_sim.K_GRID}
+    row = st.container(horizontal=True, gap="medium")
+    first = mm_sim.LOOK_DAYS[0]
+    row.metric("Verdict", {"collecting": "Collecting"}.get(v["verdict"], v["verdict"]),
+               f"day {v['days']:.1f} · looks on days {', '.join(str(x) for x in mm_sim.LOOK_DAYS)}", delta_color="off", delta_arrow="off")
+    row.metric(f"Matches with fills at {mm_sim.PRIMARY_LAT}s", f"{v['matches']}",
+               f"{mm_sim.MIN_FIRST_LOOK} needed for the day-{first} look", delta_color="off", delta_arrow="off")
+    row.metric("Settled matches scored", f"{d['scored']}", "hourly", delta_color="off", delta_arrow="off")
+    best = max(prim.items(), key=lambda kv: kv[1]["held"]["pnl"] if kv[1]["matches"] else -1e18)
+    if best[1]["matches"]:
+        h = best[1]["held"]
+        row.metric(f"Best K so far at {mm_sim.PRIMARY_LAT}s (in-sample)", f"{best[0] * 100:.0f}c: {_cents(h['pnl'])}",
+                   f"ROI {h['roi']:+.1%} ± {h['se']:.1%} on {h['matches']} matches" if h["matches"] > 2 else f"{h['matches']} matches",
+                   delta_color="off", delta_arrow="off")
+    st.markdown(f"**Return so far at {mm_sim.PRIMARY_LAT}s, by how far under global the bid sits (K)**: held to the result, "
+                f"profit over money spent, ± one standard error by match. In-sample until the verdict's first look.")
+    tiles = st.container(horizontal=True, gap="medium")
+    for k in mm_sim.K_GRID:
+        s = prim[k]
+        if s["matches"]:
+            h = s["held"]
+            tiles.metric(f"K = {k * 100:.0f}c held ROI", f"{h['roi']:+.1%}",
+                         f"± {h['se']:.1%} · {_cents(h['pnl'])} on {_cents(h['cost'])} · {h['matches']} matches · "
+                         f"300s markout {s['mark300']['roi']:+.1%}", delta_color="off", delta_arrow="off")
+        else:
+            tiles.metric(f"K = {k * 100:.0f}c held ROI", "—", "no settled fills yet", delta_color="off", delta_arrow="off")
+    pend = d.get("pending")
+    if pend is not None and len(pend):
+        pp = pend[pend["lat"] == mm_sim.PRIMARY_LAT]
+        age = (time.time() - float(pend["ts"].max())) / 60
+        if pp["fills"].sum():
+            st.markdown(f"**Waiting for results at {mm_sim.PRIMARY_LAT}s** (matches still in play or not yet settled; "
+                        f"updated {age:.0f} min ago, hourly; not counted anywhere until the match settles)")
+            st.dataframe(pd.DataFrame({
+                "K": [f"{k * 100:.0f}c" for k in pp["k"]], "Matches": pp["matches"], "Fills": pp["fills"],
+                "Contracts": pp["contracts"], "Bought": pp["cost"],
+                "Markout 60s so far": [m / c if c else None for m, c in zip(pp["mark60"], pp["mark60_cost"])]}),
+                hide_index=True, column_config={"Bought": st.column_config.NumberColumn(format="dollar"),
+                                                "Markout 60s so far": st.column_config.NumberColumn(format="percent")})
+        else:
+            st.caption(f"No simulated fills yet on matches waiting for a result (updated {age:.0f} min ago, hourly).")
+    if v.get("k"):
+        th, tm = v["test_held"], v["test_mark300"]
+        st.caption(f"Picked on the first half: K = {v['k'] * 100:.0f}c (train 300s markout t {v['train_mark300_t']:.2f}). Second half: held "
+                   f"{th['roi']:+.1%} (t {th['t']:.2f}), 300s markout {tm['roi']:+.1%} (t {tm['t']:.2f}), ${v['per_day']:.2f}/day. "
+                   f"PASS needs held t ≥ {mm_sim.T_HELD}, markout t ≥ {mm_sim.T_MARK} and ≥ ${mm_sim.MIN_PER_DAY:.0f}/day.")
+    rows = []
+    for (k, lat), f in cells.items():
+        s = mm_sim.cell_stats(f)
+        r = {"K": f"{k * 100:.0f}c", "LAT (s)": lat, "Matches": s["matches"], "Fills": s["fills"], "Contracts": s.get("contracts", 0),
+             "Bought": None, "Held P&L": None, "Held ROI": None, "± (by match)": None, **{f"Markout {x}s": None for x in mm_sim.HORIZONS}}
+        if s["matches"]:
+            h = s["held"]
+            r.update({"Bought": h["cost"], "Held P&L": h["pnl"], "Held ROI": h["roi"], "± (by match)": h["se"],
+                      **{f"Markout {x}s": s[f"mark{x}"]["roi"] for x in mm_sim.HORIZONS}})
+        rows.append(r)
+    t = pd.DataFrame(rows)
+    pct = st.column_config.NumberColumn(format="percent")
+    st.dataframe(t, hide_index=True, width="stretch", column_config={
+        "Bought": st.column_config.NumberColumn(format="dollar"), "Held P&L": st.column_config.NumberColumn(format="dollar"),
+        "Held ROI": pct, "± (by match)": pct, **{f"Markout {x}s": pct for x in mm_sim.HORIZONS}})
+    st.caption("Markout = global's price that many seconds after the fill minus the price paid, over cost: negative means fills came "
+               "just before global moved against the bid (picked off). The 1.5s rows repeat the earlier simulation that failed; the "
+               "question is whether the faster rows do better. All numbers are in-sample until the verdict's first look.")
+    f = pd.concat([cells.get((k, mm_sim.PRIMARY_LAT), pd.DataFrame()).assign(K=f"{k * 100:.0f}c") for k in mm_sim.K_GRID], ignore_index=True)
+    if len(f) and "pnl" in f:
+        f = f.sort_values("ts").assign(time=lambda x: pd.to_datetime(x["ts"], unit="s", utc=True))
+        f["P&L"] = f.groupby("K")["pnl"].cumsum()
+        st.altair_chart(alt.Chart(f).mark_line(interpolate="step-after", strokeWidth=2).encode(
+            x=alt.X("time:T", title="Fill time (UTC)", scale=alt.Scale(type="utc")), y=alt.Y("P&L:Q", title=f"Cumulative held P&L at {mm_sim.PRIMARY_LAT}s ($)"),
+            color=alt.Color("K:N", title="K", legend=alt.Legend(orient="top")),
+            tooltip=[alt.Tooltip("time:T", format="%b %d %H:%M", formatType="utc"), "K:N", alt.Tooltip("P&L:Q", format="$.2f")]
+        ).properties(height=220), width="stretch")
+    else:
+        st.info("No settled match has been scored yet: matches are scored once their result is in, hourly.")
+
+
 # One line per idea, newest first. "Running" rows get their live state in overview(); the rest are closed findings
 # (details in CLAUDE.md).
 EXPERIMENTS = [
+    ("Polymarket US two-sided market making priced off Kalshi (simulated)", "Running", "mmk2"),
+    ("Polymarket US resting orders priced off Kalshi, non-esports (simulated)", "Running", "mmk"),
+    ("Polymarket US resting orders, pulled within 0.25s (simulated)", "Running", "mm"),
     ("Polymarket US gap: does the price last?", "Running", "pmus"),
     ("Polymarket US gap: sell after 3 minutes", "Running", "quick"),
     ("Polymarket US gap: cut losers at 3 min, hold winners", "Running", "cut"),
@@ -1934,6 +2188,39 @@ def overview(orders: pd.DataFrame, beat: dict | None, last_quote: float | None, 
                 note = (f"{_cents(q['pnl'])} settled on {q['matches']} matches. " +
                         (f"{v['matches']} of {v['next_look'] or pmus_pre_paper.LOOKS[-1]} settled matches to the next look, day {v['days']:.1f} of "
                          f"{pmus_pre_paper.MAX_DAYS:.0f}." if v["verdict"] == "collecting" else f"Decided at the look at {v['look']} matches."))
+        elif note == "mm":
+            mp = mm_db()
+            md = load_mm(mp, db_mtime(mp)) if mp else None
+            if md is None or md["status"] is None:
+                state, note = "Not started", "No maker-test log here (`mm.db`)."
+            else:
+                v = mm_sim.verdict(md["cells"], md["start"] or float(md["status"]["started_ts"]), time.time())
+                state = "Running" if v["verdict"] == "collecting" else v["verdict"]
+                note = (f"{md['scored']} settled matches scored, {v['matches']} with fills at {mm_sim.PRIMARY_LAT}s. "
+                        + (f"Day {v['days']:.1f}; first look on day {mm_sim.LOOK_DAYS[0]} with {mm_sim.MIN_FIRST_LOOK}+ matches, last on day "
+                           f"{mm_sim.LOOK_DAYS[-1]}." if v["verdict"] == "collecting" else f"Decided on day {v['look']}."))
+        elif note == "mmk2":
+            kp = mmk_db()
+            kd = load_mmk(kp, db_mtime(kp)) if kp else None
+            if kd is None or kd["status"] is None:
+                state, note = "Not started", "No Kalshi-anchored maker log here (`mmk.db`)."
+            else:
+                v = mmk_sim.verdict(kd["two"], kd["start"] or float(kd["status"]["started_ts"]), time.time())
+                state = "Running" if v["verdict"] == "collecting" else v["verdict"]
+                note = (f"{v['matches']} events with fills at {mmk_sim.PRIMARY_LAT}s. "
+                        + (f"Day {v['days']:.1f}; first look on day {mmk_sim.LOOK_DAYS[0]} with {mmk_sim.MIN_FIRST_LOOK}+ events."
+                           if v["verdict"] == "collecting" else f"Decided on day {v['look']}."))
+        elif note == "mmk":
+            kp = mmk_db()
+            kd = load_mmk(kp, db_mtime(kp)) if kp else None
+            if kd is None or kd["status"] is None:
+                state, note = "Not started", "No Kalshi-anchored maker log here (`mmk.db`)."
+            else:
+                v = mmk_sim.verdict(kd["cells"], kd["start"] or float(kd["status"]["started_ts"]), time.time())
+                state = "Running" if v["verdict"] == "collecting" else v["verdict"]
+                note = (f"{kd['scored']} settled US markets scored, {v['matches']} events with fills at {mmk_sim.PRIMARY_LAT}s. "
+                        + (f"Day {v['days']:.1f}; first look on day {mmk_sim.LOOK_DAYS[0]} with {mmk_sim.MIN_FIRST_LOOK}+ events, last on day "
+                           f"{mmk_sim.LOOK_DAYS[-1]}." if v["verdict"] == "collecting" else f"Decided on day {v['look']}."))
         elif note == "real":
             note = "No orders here." if m is None else f"{_cents(m['total'])} on {m['matches']} matches. Stops for good if it falls back to the starting balance."
             state = "Paused" if m and m["paused"] else state
@@ -1976,7 +2263,7 @@ def _page(path: str, selected: list[str] | None) -> None:
         with timed("load_lag"):
             sessions, lag_trades, beat, shadow_orders = load_lag(lag_path, mtime)
             orders = load_live(lag_path, mtime)
-    home, money, lag_tab, us_tab, arb_tab, archive = st.tabs(["Overview", "Real money", "Lag bot", "Polymarket US", "Arbitrage", "Archive"])
+    home, money, lag_tab, us_tab, arb_tab, mm_tab, archive = st.tabs(["Overview", "Real money", "Lag bot", "Polymarket US", "Arbitrage", "Maker test", "Archive"])
     with home, timed("overview tab"):
         overview(orders, beat, float(sessions["last"].max()) if len(sessions) else None, pmus_db())
     with money, timed("real money tab"):
@@ -2000,6 +2287,10 @@ def _page(path: str, selected: list[str] | None) -> None:
         pmus_view(pmus_db())
     with arb_tab, timed("arbitrage tab"):
         arb_view(arb_db())
+    with mm_tab, timed("maker tab"):
+        mm_view(mm_db())
+        st.divider()
+        mmk_view(mmk_db())
     with archive, timed("archive tab"):
         st.caption(f"The older odds-based tools, on the sidebar's database: `{Path(path).name}` · {trades['run_id'].nunique()} run(s) · "
                    f"{len(trades):,} paper trades. The sidebar's run filter applies here only.")

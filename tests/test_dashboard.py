@@ -105,7 +105,7 @@ def app(monkeypatch, path):
     return AppTest.from_file(str(Path(__file__).parent.parent / "dashboard.py"), default_timeout=60).run()
 
 
-TABS = ["Overview", "Real money", "Lag bot", "Polymarket US", "Arbitrage", "Archive", "Performance", "Trades", "Kalshi vs books", "Live feed",
+TABS = ["Overview", "Real money", "Lag bot", "Polymarket US", "Arbitrage", "Maker test", "Archive", "Performance", "Trades", "Kalshi vs books", "Live feed",
         "Coverage & matcher"]
 
 

@@ -37,6 +37,10 @@ deploy/pull_db.sh root@HOST                                             # snapsh
 .venv/bin/python pmus_logger.py --seconds 3600 --db pmus.db             # log Polymarket US vs global prices (free, read-only)
 .venv/bin/python arb_logger.py --report --db arb.db                     # Kalshi + Polymarket US arbitrage depth log (server: arb-logger)
 .venv/bin/python pmus_logger.py --report --db pmus.db                   # progress against the fixed rule
+.venv/bin/python mm_logger.py --report --db mm.db                       # sub-second maker-test log (server: mm-logger)
+.venv/bin/python mm_sim.py --db mm.db --pmus-db pmus.db                 # resting-order test: cell table + fixed verdict
+.venv/bin/python mmk_logger.py --report --db mmk.db                     # Kalshi-anchored maker log (server: mmk-logger)
+.venv/bin/python mmk_sim.py --db mmk.db                                 # Kalshi-anchored maker test: cells + fixed verdict
 .venv/bin/python polymarket_client.py --games cs2 --closed --days 2     # list Polymarket matches (free)
 .venv/bin/python view_logs.py                                           # report on every run in paper_trades.db
 ODDS_API_KEY=... .venv/bin/python odds_client.py --list-sports [--all]  # The Odds API sport keys (free call). It has NO esports (checked Nov 2026)
@@ -102,6 +106,8 @@ Max drawdown is computed on bankroll + cumulative realized P&L in fill order. Mo
 | `lagtrader.py` | Live paper test: Polymarket CLOB mid as fair value vs batched Kalshi in-play books, PaperTrader with a max-edge cap, every comparison in `lag_quotes`, `--grade` scores fills and the whole quote set | done + tested; first 3-min live check ok |
 | `lag_replay.py` | Offline variant grid over `lag_quotes`: same execution rules as the bot, train/test split by match, pick on train t-stat, report test | done + tested; needs more settled data |
 | `executor.py` | Demo-exchange executor: `DemoTrader` (signed V2 IOC create, balance, fills; demo hosts only), `DemoExecutor` (PaperTrader hook: shadow decides, then the same order goes to demo, logged in `demo_orders`; stop file, daily cap, error breaker, no POST retry), `reconcile`, CLI `check` / `smoke` / `reconcile` | done + tested; **on the server in demo mode since Nov 15 2026** |
+| `mm_logger.py` / `mm_sim.py` | Sub-second Polymarket US + global WebSocket log (every best-price change, every US trade with taker side) and the resting-order (maker) simulation with a rule fixed before the first row | done + tested; on the server since Dec 2 2026 |
+| `mmk_logger.py` / `mmk_sim.py` | Kalshi-anchored maker test: Kalshi books (~1s REST polls) + the Polymarket US socket on arb_logger's links (tennis, US sports, soccer, esports control), and the same simulation as mm_sim with Kalshi's mid as the fair, rule fixed before the first row | done + tested; on the server since Dec 3 2026 |
 | `arb_logger.py` | Read-only Kalshi + Polymarket US arbitrage depth log, esports + tennis / NBA / college / NHL / NFL / soccer, pre-match and in-play: at each episode (pair < $1 after fees, 2 rounds) reads both books, `arb_eps` / `arb_links` in `arb.db` | done + tested; on the server since Nov 30 2026 (all sports since Dec 1) |
 | `pmus_logger.py` / `pmus_score.py` / `pmus_paper.py` / `pmus_quick.py` | Read-only Polymarket US vs global price log (1.5s) with a pass rule fixed before the first row; `PmusDB` (`pmus.db`), scoring, report. No account, no orders | done + tested; on the server since Nov 25 2026 |
 | `shadow.py` | Shadow mode: for each paper signal, the order a live bot would send (Create Order V2, IOC bid), live risk limits, simulated IOC fill on the book at arrival, `shadow_orders` log + settlement. No network code | done + tested; live on the server from Nov 14 2026 |
@@ -371,6 +377,25 @@ Per-map version of the lag backtest (`research/maps_collect.py`, `research/maps_
   *positive* here (match +13%, t 1.1; map +6.6%), unlike the 90-day backtest (-3.9%) and the live data. Noise either
   way: the underdog rule rests on the live every-ask result and the 90-day backtest, not on this window.
 
+Does the MATCH price lag map results / map prices? (`research/maps_vs_match.py DIR /var/tmp/lag_esports`, rule fixed in
+its docstring before running; Dec 2 2026; data `/var/tmp/maps_vs_match`, report `report.txt` there). **NOT SUPPORTED on
+either venue.** Implied match fair = map score + the current map's last price (Kalshi or Polymarket map tape) with maps
+iid at a strength s solved from the pre-match match price; buy Kalshi match prints or Polymarket match taker prints
+>= 2/4/6% under it (2s / 15s), in-play, sides 35-95%, one per side-minute, held.
+- Data: the Nov 12 per-map files were gone, so `maps_collect.py --days 90 --until 2026-11-08` was rerun (3,277 maps,
+  ~90 min). `poly_match_taker.parquet` = fills2's taker rows + BUY/SELL from copytrade.db (fills2 has no side).
+- **The deciding map usually has no market on either venue** (BO3 at 1-1: no "Game 3 Winner" on Polymarket, empty Kalshi
+  "-3" event; 664 of 698). The first run required every played map, kept only 2-0 sweeps, and "passed" at +25-38% (t 5-9):
+  outcome-correlated selection, void. The fix (in the docstring) treats an unlisted decider as known only via the match
+  result and the match market's own decided time. 1,508 matches (1,414 BO3, 94 BO5), train to Oct 20.
+- Picks: Kalshi kmap / post-map-end 300s / >= 2% / 2s: train +10.0% (t 1.8) -> test -4.1% (t -0.6). Polymarket kmap /
+  all / >= 4% / 2s: train +4.2% (t 1.2) -> test +4.8% (t 1.1, halves -0.7 / +10.4%). No train t near 3.
+- Bands (all periods): buying >= 2% under the implied fair returns +1-5% (t <= 1.9); >= 4% over it loses 7-8% (t -3).
+  A slightly informative model, not a tradable lag. Only 5.5% of the Kalshi pick's buys were also lag-bot signals.
+- Speed: at the map's decided moment (map price >= 0.97) the match price has done ~35-41% of the move the model implies
+  (from 120s before), ~50% at +10s, ~60% at +30s, ~75-78% at +5 min, about the same on both venues; the remaining
+  |match - implied| (~4.5c) is mostly model error (maps aren't iid), not lag, since buying it doesn't pay.
+
 Tennis version of the lag backtest (`research/sport_links.py`, `research/ktrades_par.py`, then `lag.py` / `bands.py`
 unchanged; Nov 14 2026):
 - Kalshi tennis match-winner series: `KXATPMATCH`, `KXWTAMATCH`, `KXATPCHALLENGERMATCH`, `KXWTACHALLENGERMATCH`
@@ -511,6 +536,14 @@ tick):
       price logger (count stayed 8) or us; ~0.6 US and ~0.35 Kalshi calls/s.
     - `python arb_logger.py --report --db arb.db` (also `deploy/status.sh`): episodes/day, margin, duration, read
       coverage, US size, $ an episode and $/day by group and phase. Judge after ~1 week.
+    - **Paused Kalshi markets (Dec 3 2026).** At 2.7 days tennis in play showed a "$197-263/day" upper bound, but 76% of
+      it was two ITF women's matches (Noguchi vs Bruno, Jadhav vs Patil) where Kalshi had paused trading: zero Kalshi
+      prints 08:00-09:40 UTC, the book frozen (550 at 78c, 1,500 at 13c) while US traded the live score. Without them,
+      ~$15/day upper bound (two more wide-book ITF matches $27 of it), the rest ~$3/day; median episode $0.00 on 0.1
+      contracts. Since then, in play, each episode stores `k_book_age_s` (our reads saw Kalshi's top 3 levels a side
+      unchanged that long) and, at >= 60s (`STALE_S`), `k_trade_age_s` from `/markets/trades`; `k_stale` = 1 when both are
+      >= 60s or the tape can't be read, and `--report` leaves those out (printing what it left out). Older rows were
+      flagged once by `--backfill-stale` from the trade tape alone (book age NULL).
   - **Settlement rules, Kalshi vs Polymarket US (read Dec 1 2026 from both venues' market text):** overtime is
     included on both (NBA / NHL incl. shootout / NFL / college); NFL ties pay $0.50 on both; soccer is 90 min +
     stoppage on both, draw its own outcome (no extra time / penalties); postponements: both 48h / two days (tennis two
@@ -741,6 +774,9 @@ evidence plus capped downside. Its purpose: real fills, latency and competition 
   dashboard's Lag test tab (Real money section) show orders, fills, cost and P&L.
 - Known handicap: the order goes out after PaperTrader's simulated 1-1.5s latency, then the real round trip
   (~0.2-0.5s from Nuremberg), so real fills may trail shadow's.
+- **Stopped for good Dec 3 2026 ~06:28 UTC** by the $0 total-loss floor (settled P&L -$1.58 since Nov 16, after
+  +$17.86 on Dec 2; roughly break-even over ~2.5 weeks). **The user decided the same day to leave it stopped.** Paper
+  and shadow keep running; real Kalshi orders resume only by a new explicit decision (and a new floor).
 - First real order (Nov 16 2026 19:31 UTC): 2 contracts at $0.93, filled in 308 ms, $1.87 with fee, the same as
   shadow's simulated fill; `reconcile --real-money` clean. Starting balance $159.98.
 - **Tax records** (`tax_ledger.py`, read-only, production key): a daily timer (`tax-ledger.timer`, 06:30 UTC, only
@@ -969,6 +1005,77 @@ this account's scale.**
 - **Retrospective timing failed** (`ends`, 721 OpenDota games on 303 matches): Valve's `start_time` isn't the horn
   (Polymarket locks a median 12 min after start_time + 90 + duration), so OpenDota can't time events to the second.
   `live` records Steam league games next to both Polymarket venues if the user ever supplies `STEAM_API_KEY`.
+
+## Resting-order (maker) test on Polymarket US (mm_logger.py, mm_sim.py; since Dec 2 2026)
+
+Can a bid resting on Polymarket US a few cents under global's price make money if it is pulled within ~0.25s of global
+moving? research/pmus_maker_sim.py said no at 1.5s re-quotes (fills came right after global moved against the bid). No
+history has sub-second books or US trades with their side, so this is a forward log, not a backtest.
+- **Feeds (checked Dec 2 2026 from the server):** global `wss://ws-subscriptions-clob.polymarket.com/ws/market` is public
+  (`{"assets_ids": [...], "type": "market", "custom_feature_enabled": true}`; book / price_change with best_bid / best_ask /
+  best_bid_ask / last_trade_price; text `PING` every 10s). Polymarket US `wss://api.polymarket.us/v1/ws/markets` needs the API
+  key in the handshake (Ed25519 over timestamp + `GET` + `/v1/ws/markets`): the user's key is used read-only, as by the tax
+  ledger. Both camelCase (`subscriptionType: "SUBSCRIPTION_TYPE_MARKET_DATA"`, `marketSlugs`) and snake_case numeric forms are
+  accepted; MARKET_DATA sends a full-book snapshot on every change, TRADE sends price, quantity, `taker.side` / `maker.side`
+  on the long book (ORDER_SIDE_BUY = lifted offers), `tradeTime` (ns ISO), trade `id`. Median receive delay vs exchange time
+  ~43 ms global, ~47 ms US. US books near the best price were often hundreds of contracts deep in the first check.
+- **Log** (`mm-logger.service`, `/var/lib/tradingbot/mm.db`, `EnvironmentFile=/etc/tradingbot/pmus.env`): links = pmus.db
+  `pmus_matches` (read-only) x Gamma token ids, every 5 min, matches from 4h ago to 6h ahead; sockets reconnect when the links
+  change. Tables `mm_g` (global best prices per change, team j's own token), `mm_g_trades`, `mm_us` (top 5 levels a side as
+  JSON, on change), `mm_us_trades`, `mm_conn` (connect / drop times; the sim quotes only while both feeds are up), `mm_links`,
+  `mm_status`. First 2-minute run: 23 matches, 897 US book rows, 66 US trades, 0 errors.
+- **Rule FIXED Dec 2 2026 before the first row** (`mm_sim.py` docstring, `tests/test_mm.py::test_rule_constants_are_frozen`):
+  bid at floor_cent(global mid - K) for each side >= 35% (global spread <= 4c), re-placed LAT after each global change, pulled
+  LAT after the fair goes invalid, post-only against the US ask seen LAT earlier; join behind the shown size, fill on trades
+  at our price after the queue, or all at once on a trade through it; 10 contracts a quote, 50 a team, one team per match,
+  no maker fee, held (void 50c). Grid K 1-4c x LAT 0.1 / 0.25 / 0.5 / 1.5s. Decision at LAT 0.25s: pick K on the first half
+  of matches (best 300s-markout t, >= 30 train matches), PASS on the second half if held ROI t >= 2.5, 300s markout t >= 3
+  and >= $10/day; FAIL if the held ROI's upper bound < 0 at any look or no PASS by day 21. Looks day 7 (>= 100 matches), 14,
+  21. A PASS means a discussion with the user; nothing here can trade (`test_neither_module_can_trade`).
+- **Scoring and dashboard:** `mm-sim.timer` (hourly at :20) runs `mm_sim.py --update`, which simulates each settled match
+  once for the whole grid into `mm_fills` (`mm_scored` marks it done). The dashboard's **Maker test** tab
+  (`DASHBOARD_MM_DB`, server `/var/lib/tradingbot/mm.db`) reads only those tables plus the log's status: feed health,
+  verdict, the 16-cell grid with markouts and held ROI, and cumulative P&L by K at 0.25s. It never runs the simulation.
+  Each update also replaces `mm_pending` (fills so far on linked matches still waiting for a result, with a 60s markout on
+  fills at least 60s old): shown on the tab as "Waiting for results", informational only, never in the verdict.
+
+## Kalshi-anchored maker test (mmk_logger.py, mmk_sim.py; since Dec 3 2026)
+
+The maker test above prices US bids off global Polymarket, which leads only in esports. Everywhere else Kalshi leads
+Polymarket US (leader/follower screen: US does ~96% of the closing in non-sports, follows Kalshi in tennis, and quotes US
+sports off Kalshi within the minute), so this runs the same test with Kalshi as the anchor. Read-only; nothing can trade
+(`tests/test_mmk.py::test_neither_module_can_trade`).
+- **Log** (`mmk-logger.service`, `/var/lib/tradingbot/mmk.db`, `EnvironmentFile=/etc/tradingbot/pmus.env` for the US
+  handshake only): links from arb_logger's linker (re-run every 10 min in-process, its tables in memory), one `mk_links`
+  row per US market with `k_long` / `k_short` (soccer: `k_short` None, short fair = 1 - long). Kalshi: public batched
+  `/markets/orderbooks`, in play every 1s, pre-match (within 6h) every 5s, calls >= 0.25s apart, paused under half the IP
+  budget or 60s after a 429 (MemoryMax 700M: it peaked at 366 MB in its first 17h); `mk_k` row per change of best bid / ask / sizes at our receive time. Polymarket US: mm_logger's
+  `on_us` into `mm_us` / `mm_us_trades`, split over sockets of 200 markets (`US_PER_SOCKET`): a connection refused the
+  11th subscription ("max subscriptions per connection reached", 553 markets on one socket). `mm_conn` feeds `kalshi` / `us`.
+- First run (Dec 3 08:10 UTC): 551 US markets (tennis 216, soccer 93, esports 88, NCAAWB 53, NHL 34, NFL 29, NCAAMB 19,
+  NCAAF 16, NBA 3), 3 sockets, ~1 Kalshi call/s, 0 errors, no 429s for the other services. Side check on the first
+  prices: 172 markets with both books, median gap 1.5c (tennis) / 2.5c (esports); all 13 over 10c were wide Kalshi books
+  (mostly ITF, 30-60c spreads) with the US price inside them, no flipped sides. Pre-match Kalshi tennis / esports spreads
+  were a median 5c / 10.5c vs 1c on US, so the 4c rule leaves many pre-match sides unquoted. ~2 MB per 10 min early on
+  (watch disk; mm_us is most of it).
+- **Rule FIXED Dec 3 2026 before the first row** (`mmk_sim.py` docstring, `test_rule_constants_are_frozen`): mm_sim's
+  rule with Kalshi's mid (own YES market, spread <= 4c, 5-95%, side >= 35%) as the fair, seen only at poll times;
+  `mm_sim.simulate` imported unchanged (queue, post-only, 10 a quote, 50 a side, one side per US market, no fee); held to
+  Polymarket US's own settlement (`mk_results`, from `/v1/markets/{slug}/settlement` 3h+ after the start). Grid K 1-4c x
+  LAT 0.25 / 0.5 / 1.5s. Errors clustered by US event. Verdict at 0.25s on every group except esports (the control):
+  train / test by median start, pick K on train 300s-markout t (>= 30 train events), looks day 7 (>= 100 events) / 14 /
+  21, PASS held t >= 2.5, markout t >= 3, >= $10/day; FAIL upper bound < 0 or no PASS by day 21. A PASS means a
+  discussion with the user.
+- **Two-sided variant (classic market making), rule FIXED Dec 3 2026** (user's request, while mk_results / mk_fills /
+  mk_scored were all empty; second part of the `mmk_sim.py` docstring). The one-sided rule buys at a discount and holds:
+  after a fill it never quotes the other team. Here both teams are bid at once all the time (a bid for B = an offer on
+  A), so a fill on each side is a round trip paying exactly $1 whoever wins. No 35% floor, no one-side rule; inventory
+  |long - short| <= 50 (`MAX_NET`) and <= 200 bought a side per market (`MAX_GROSS`); no price skew. Everything else
+  (fair, fill engine logic, grid, pass bar, looks) as above; fills in `mk_fills2`, its own verdict. `round_trips()` reports
+  the share of contracts paired and the paired vs leftover P&L (descriptive).
+- `mmk-sim.timer` (hourly at :35) runs `mmk_sim.py --update`: results, then each settled US market scored once for the
+  whole grid into `mk_fills` and `mk_fills2`. Dashboard: Maker test tab, second section (`DASHBOARD_MMK_DB`) with a two-sided table, and an Overview row for each version.
+  `deploy.sh` installs both units when `pmus.env` exists; `status.sh` prints the log report and verdict line.
 
 ## Polymarket US trader (pmus_trader.py; shadow since Nov 27 2026)
 
@@ -1369,3 +1476,246 @@ its docstring before running; reports in `/var/tmp/kalshi_crypto/*.txt`).
   steadily (47.8 / 57.1 / 65.9 / 90.4 / 126 x1e-4 at 0 / 1 / 2 / 5 / 10s). Takers who paid below fair lost (-8% to -13%).
 - Conclusion: Kalshi crypto is priced off spot within about a second by market makers; the leader/follower gap that
   works for Polymarket US esports doesn't exist here at taker speed from a laptop. Not worth building.
+
+## Kalshi maker screen by category (research only; Dec 3 2026)
+
+Is resting-order (maker) flow safe anywhere on Kalshi, outside esports? **NOT SUPPORTED; no category stands out.**
+`research/kalshi_maker_screen.py fetch|run OUT` (rule in its docstring, hash d7c14d63, fixed before any tape was
+fetched; data, `report.txt` and `cells.csv` in `/var/tmp/kalshi_maker`).
+- Sample: the longshot study's frame (settled Aug - Nov 2026), per category events in random order until 150 events or
+  300k prints: 1.50M maker fills (every print's resting side, capped 25 contracts) on 1,435 events, 0 failed downloads.
+  `/markets/trades` costs 50 rate-limit tokens a call, `/historical/trades` 10. Trades carry `taker_side`
+  (`taker_outcome_side`, `taker_book_side` too). Elections hit the print cap after 8 events (mega markets).
+- By category, held to the result: weather -0.4%, commodities +3.1% (t 2.8), crypto +2.6%, economics 0%, entertainment
+  -0.7%, financials -4.8%, mentions +0.6%, politics -0.5%, sci/tech -0.5%, sports -0.5%, elections +6.2% (8 events).
+  1h / 24h markouts are within +/-2.5% everywhere: no category's flow is clearly benign or clearly toxic.
+- By price: makers buying under 15c lose 46% (the longshot bias from the other side); 85-98c +4.9% (t 3.6), but train
+  +1.0% / test +6.9% and **+1.7% (t 1.8) without the 8 election events**; median hold 19 days.
+- Pick (train t): Sports 85-98c in the last 6h, train +6.7% (t 11.7) -> test +8.0% (t 11.2) on only 28 test events
+  (< 30): fails the rule. Mostly late in-play soccer favourites (Eredivisie, Danish Superliga); 17 of 96 events had a
+  losing fill, +$7.1k on $104k. Seen after the verdict; and every print is assumed to be our fill, while late in-play
+  favourites have deep queues of other makers. 45 of 87 eligible cells were positive in test (chance).
+- Pitfalls: event files with no trades save `block` / prices as object columns (cast after concat); `T.cat` is the
+  pandas categorical accessor, use `T["cat"]`.
+
+## Kalshi gas prices (research only; Dec 3 2026)
+
+Does a public-data model (recent AAA changes + RBOB futures) beat Kalshi's daily US gas price ladder? **No.**
+`research/kalshi_gas_fetch.py OUT` then `research/kalshi_gas.py OUT` (rule in its docstring, hash 1273296d, fixed before
+any candle or futures price was fetched; data and `report.txt` in `/var/tmp/kalshi_gas`).
+- Market: `KXAAAGASD`, "AAA national average regular gas on day D strictly greater than $X", strikes 0.5c apart
+  (`greater`), opens 13:00 UTC on D-1, closes 04:59 UTC on D, settles ~12:06 UTC on D on AAA's number
+  (`expiration_value`, 4 decimals); fee quadratic, multiplier 1. Daily since late March 2026 (a few 2023-24 events).
+  Median ~166k contracts an event. `KXAAAGASM` (monthly) has maker fees; `KXAAAGASW` (weekly) is empty.
+- Model: OLS of the daily change on the last two changes, the 7-day mean change and RBOB's 5 / 10-close change.
+  It halves the error of "no change" (test residual SD 1.3c vs 2.0c), but **the market is far more accurate**: Brier
+  model 0.10-0.12 vs market mid 0.03-0.05 (test), and the market's lead grows through the day (it sees intraday data,
+  e.g. GasBuddy's live average, which has no free history).
+- 36 variants (time x side x edge 5-40%): pick T1 NO edge >= 20% train +14.6% (t 0.6) -> **test -16.1% (t -1.1)**;
+  1 of 36 positive in test; T2 / T3 lose 30-50% (t -2 to -4). NOT SUPPORTED.
+- Calibration (mid): mild YES overpricing at 5-30c (mid 9% won 4.9%; 22% won 14%), the usual longshot pattern; not
+  tested as a trade (the longshot study found half-spread + fee eats it).
+- Pitfall hit here too: `astype("int64")` on a microsecond datetime is not nanoseconds; the first run matched no
+  quotes. Use `(dt - pd.Timestamp(0)) / pd.Timedelta(seconds=1)`.
+
+## Kalshi index markets (research only; Nov 30 2026)
+
+Do Kalshi's S&P 500 / Nasdaq-100 markets lag the index, so a taker can buy below a model fair? **No.**
+`research/kalshi_index_fetch.py OUT` then `research/kalshi_index.py OUT` (rules fixed in its docstring before running;
+data in `/var/tmp/kalshi_index`, 378 MB, report in `report.txt` there).
+- Series: `KXINXU` / `KXNASDAQ100U` (hourly above/below, settle 10:00-16:00 ET on the index value at that time,
+  ~90 strikes an event, ~$560k / $330k of prints a day), `KXINX` / `KXNASDAQ100` (daily close ranges, 25-point
+  brackets, ~$5k / $1k a day), `KXINX15M` (S&P up in 15 min vs the 1-min close at the window start, ~$230k a day).
+  Fee `quadratic`, multiplier 1 (0.07). `linear_cent` prices. Settlement source S&P DJI (Pyth, Bloomberg, ... as
+  backups); `expiration_value` is the index value. `KXINXI`, `KXNDQ15M`, `KXINXAB` and the old non-KX series are empty.
+- Underlying: Yahoo chart API 1-minute bars of `^GSPC`, `^NDX`, `^VIX` (the indexes themselves; 1m only for the last 30
+  days, unofficial endpoint, personal-use terms). Bar close at the settle minute matches `expiration_value` (median 0 bp).
+  Pyth's history API now needs a key (Hermes historical 401); `^VXN` has no 1m bars.
+- Kalshi rate limits are shared across everything on the machine: with another fetch running, ~20% of requests got 429.
+- Test: Nov 2-30 (20 trading days, train 12 / test 8), 476k prints on 712 events. Lognormal fair from the last
+  completed index bar, VIX-scaled vol with a train-fitted intraday profile. Picked hourly, edge >= 10%: train +12.5%
+  (t 2.3) -> **test -0.7% (t -0.2)**, halves +3.4% / -6.2%. NOT SUPPORTED. 15m loses at every edge; daily ranges are
+  too thin (15 test events).
+- **No lag.** Kalshi prints fit the index best at delta +0s (interpolated between minute closes; hourly and 15m), daily
+  at +15s; -15s already fits worse. Kalshi's price beats the model's Brier at prints (0.200 vs 0.212 on test) and ties
+  it on every-ask minutes. Picked signals claimed +10.3c, and the next Kalshi print 10s+ later had moved +0.2c: the
+  "edge" is model error, not Kalshi lagging. Not tested: a sub-second feed (1m bars can't show a lag under ~15s).
+- No live latency sample: the study ran after US market hours.
+
+## Kalshi bracket sums (bracket_logger.py; Dec 1 2026, research only, not deployed)
+
+Can buying every leg of one mutually exclusive Kalshi event lock a profit? **No: nothing paid in 1.6 live hours or in
+four months of weather candles.** `bracket_logger.py` (read-only, no keys, `brackets.db`; tests
+`tests/test_bracket_logger.py`), `research/bracket_sums_hist.py` (candles already on disk).
+- Kalshi marks events `mutually_exclusive` (collateral `MECNET`): 11,235 of 18,754 open events (Nov 30 2026), 3,098 with
+  3+ active markets (42,461 markets). Most are election candidate lists and sports futures; 132 are exhaustive numeric
+  ranges (weather highs / lows, crypto and index ranges, GDP, CPI, ...), 649 are 3-way games (team / team / Tie).
+- Two trades: **NO on every leg with a bid** pays k - 1 for k legs whoever wins, whether or not the list is exhaustive,
+  so it pays when the YES bids sum over $1 after fees. **YES on every leg** pays $1 only if the outcomes are exhaustive:
+  checked from the strikes (one `less`, one `greater`, contiguous `between`s at the strikes' precision) or a 3-market
+  `*GAME` event with a Tie. Candidate lists' YES sums under $1 (KXRPRESPRIMARY etc.) leave people out: not arbitrage.
+  Fees use each series' `fee_multiplier` (`/series`; 0, 0.5 and 1 exist).
+- Live (Nov 30 23:55 - Dec 1 01:30 UTC, laptop, 8 tokens/s; the full set wants ~150 tokens/s, so events are read by
+  lateness relative to their interval and 1,890 of 3,098 got read; the slowest tier was mostly skipped): 18,586 event
+  reads, **0 episodes, no read ever positive**. Best YES margin -1.97c (3-way soccer), ranges -2.4c (p50 -6.3c);
+  best NO margin 0.00c (KXBTCY), then -0.01c / -0.03c; 14 events came within 1c. Market makers keep the sums pinned at
+  about $1 plus fees.
+- History (weather KXHIGH*, 2,420 events, hourly candle closes Aug-Nov 2026): YES positive at 0.08% of event-hours (52,
+  max 3.0c), NO 0.07% (50, max 1.2c); about 0.4 a day across 20 cities, unknown size, and candle closes aren't
+  simultaneous, so an upper bound. Index daily ranges (1-min candles only in active minutes) are uninformative.
+- `/events?with_nested_markets=true` is 50 tokens a page (~94 pages for every open event); `--events-json` starts from a
+  saved dump. A sibling fetch on the same IP caused 22 429s an hour at our 8 tokens/s.
+
+## Kalshi favourite-longshot bias (research only; Dec 1 2026)
+
+Is the longshot overpricing seen in Kalshi weather broad enough, across categories, to trade the other side (NO on cheap
+YES, YES on 85-97c favourites) after the taker fee and spread? **NOT SUPPORTED** (the registered rule printed PASS, but
+on cells with no losses at all, see below). `research/kalshi_longshot_fetch.py sample|candles OUT`, then
+`research/kalshi_longshot.py check|run OUT [--corrected]` (rules in its docstring, hash 765153fc; data and
+`report.txt` / `report_corrected.txt` in `/var/tmp/kalshi_longshot`).
+- Sample: settled markets closing Aug 1 - Nov 30 2026, 12 categories x 300 random events (series in random order, <= 15
+  events a series, <= 10 markets an event): 3,303 events, 21,927 markets, 0 failed downloads. World / Health / Social /
+  Companies have almost nothing settling in the window. Decisions 24h / 6h / 1h (and 168h / 72h) before the anchor, at
+  the last hourly candle's bid / ask, 1 contract, held; errors clustered by event; train to ~Nov 1, test after.
+- API notes: `/historical/markets` and `/events` **ignore** min/max_close_ts (only live `/markets` honours them), so
+  frames are drawn series-first. Rate limit is a 600-token bucket refilling ~200/s; `/events` and every candlestick
+  endpoint cost 50, `/markets?event_ticker` and `/historical/markets?event_ticker` are unmetered. Hourly candles are
+  **omitted when nothing changed** (next open = prior close): carry the last candle forward, never require one per
+  hour. `/events?status=settled` drops events with any open market. `expected_expiration_time` is not rewritten on
+  an early close (C1: 7% / 15% of YES / NO equal close), so it is the ex-ante anchor; `early_close_condition` has
+  ~300 wordings, so don't classify deadline markets by text. Batch candlesticks 400 when the range is too long.
+- **Registered run**: 5 of 164 cells "survive" (NO at YES ask <= 5c in Commodities, Economics, Politics,
+  Entertainment; +1.2-1.6% test, t 6-12), but every one had **zero losing trades** (46-151 trades): the t-stat only
+  measures cost variation. The 95% upper bound of the event loss rate (3.9-7.2%) is far above the 1.2-1.5% that
+  wipes out the margin. Two defects found after running: R4 "favourites" were mostly dead books (92-97c ask, 0-3c
+  bid), giving a spurious -38%; and text-classified deadlines missed variants.
+- **Corrected (post-hoc: anchor = expected expiration for all; bid >= 1c and spread <= 10c)**, pooled: NO <= 5c +0.5% /
+  -0.4% / +0.0% (24h / 6h / 1h, t < 1.4); NO 5-15c -0.7% / +0.2% / +1.8%; NO 15-30c -4.5% / -6.6% (t -2.0 / -2.3);
+  YES 85-97c -3.6% / -2.2% / +4.7% (t -2.0 / -1.0 / 2.1, 50 trades). Same two zero-loss Commodities cells survive.
+- Calibration (24h, mid): longshots are overpriced, but only by ~2c: 2-5c mid 3.1% vs 1.25% realised (t -4.3), 5-10c
+  6.9% vs 4.6% (t -2.4); 10-95c is calibrated within noise; 95-98c wins 98.2% vs 96.6% (t 2.5). Buying NO at 1 - bid
+  pays the half-spread plus fee, which is about the size of the bias. Weather's 13-60% losses at the YES ask were
+  mostly the spread on cheap brackets, not a bigger bias.
+- Best / worst (corrected, all times): Financials NO 5-15c +3.6% and Sci/Tech NO <= 5c +1.4% (few or no losses), Economics
+  NO 15-30c +7.7% (t 1.9); Sports NO 15-30c -9.1% (t -2.3), Entertainment NO 15-30c -8.7%, Sports YES 85-97c -7.0%.
+- Deadline slice ("by DATE" markets, 168h -> 1h before the deadline): no faster-than-justified YES decay. NO on cheap
+  YES (<= 15c) is -2.5% to +0.2% from 168h to 6h (t < 1), -8.5% / -16.8% at 1h (21 / 16 trades); cheap YES at 1h hit
+  more often than priced (2-5c: 9.5% of 21), small.
+- Capacity: median 200-350 contracts traded on a market in the 6h after a decision (p75 1.3-3.5k); the sampled
+  markets alone saw ~$10-30k a day per rule. Not the constraint.
+- Conclusion: the bias is real but ~2c at the tails, smaller than half-spread + fee; selling longshots is
+  picking up pennies with no observed losses and a loss-rate bound 3-5x break-even. Not worth trading.
+
+## Kalshi vs Polymarket US, non-sports (research only; Dec 2026)
+
+Are there cross-venue arbitrages or a lead/lag between Kalshi and Polymarket US outside sports? **No arbitrage worth
+capital; the history test is NOT SUPPORTED (rule hash e5f5bd6d).** Kalshi is the informed venue: after a 4c+ gap the US
+price does 96% of the closing. `research/kalshi_pmus_nonsports_fetch.py OUT inventory|closed|books|ksettled|history`,
+then `research/kalshi_pmus_nonsports.py OUT link|snapshot|histlinks|history`; data and `report.txt` in
+`/var/tmp/kalshi_pmus_nonsports`.
+- US non-sports API: `/v1/events?categories=politics|culture|crypto|finance|macro|climate|geopolitics|technology|science`
+  (`closed=true|false`, `limit` 100, `offset` paging; 9 categories, `/v1/categories` lists the tabs; `/v2/events` 404s).
+  Dec 1: 997 open events / 9,096 markets (politics 443, culture 252, crypto 63, finance 57, macro 57, climate 48).
+  Closed crypto / finance lists are 60k+ 5m/15m up-down events. Many US series copy Kalshi's (temp-*high = KXHIGH*,
+  btc-above-day = KXBTCD, usgas-week = KXAAAGASW, usfed-fomc = KXFEDDECISION, uscpi = KXCPI, ...).
+- **Gotchas:** a closed US market's `outcomes` labels are not in `outcomePrices` order: read the result from
+  `marketSides[long=true].price` (agrees with `/v1/markets/{slug}/settlement`). `feeCoefficient` 0.11 on every market is the
+  retail tier-1 rate; API takers pay 0.0695 (70% rebated to Dec 31). `/v1/price-history` returns 14 days of minutes in one
+  call; Kalshi candlesticks cap at 5,000 a request. US politics quotes on a 0.001 tick.
+- Linking (fuzzy title >= 75, guard words that must agree on both sides: city, tenor, high / low, nominee, round, dates,
+  years; strikes as canonical intervals, names token_sort >= 90 with equal numbers; dated series by close time;
+  contested Kalshi events dropped): **226 open US events / 2,613 markets** linked (crypto 720, culture 1,270, politics
+  326, macro 186, climate 72). Weather brackets are often offset 1F between venues (different contracts, not linked).
+- Snapshot (both books read back to back, median 2.8s apart): 1,117 two-sided pairs; median mid gap 0.5-1c. Pairs < $1
+  after both taker fees on 157 markets, ~$21k at book depth but **~0.6% total margin**, $20.7k of it on 2028 presidential
+  state markets (~25 months lock-up, ~0.3%/yr). Pairs settling within 6 months: ~$320 on $50k, mostly 0.2-2c longshot
+  tick differences. Not worth capital.
+- History (4,037 settled pairs Apr-Nov 2026: weather 2,117, macro 1,135, politics 711, culture 74; 0 failed downloads;
+  results disagree on 6 markets / 4 weather events):
+  - Who moves after a 4c+ gap: US +0.27 / +1.18 / +2.51c at 1 / 15 / 60 min, Kalshi +0.01 / +0.05 / +0.10c.
+  - Brier: Kalshi better in every category (US - Kalshi +0.0036 +/- 0.0008).
+  - Fixed trade rule (buy the cheaper venue, held): train +9.0% (t 2.5) -> **test -5.8% (t -0.95)**, halves -10.6 / -2.2%.
+  - Post-hoc lead, not a pass: buying **US** when cheaper +20% (train +22%, test +17% +/- 9), but +80% of it at 20c+ gaps
+    (stale US prices, one-price history, fills assumed; US ask size median 3-150 contracts). Buying Kalshi when cheaper
+    loses (-8%). A read-only logger plan for it is in `report.txt` (not built).
+- **Resolution differences (both-legs-lose risk):** weather (US = NWS CLI, Kalshi = The Weather Company; the 6
+  disagreements), snow (Kalshi counts a trace, US needs 0.1 in), San Jose low (Kalshi hourly readings vs US CLI minimum),
+  Musk net worth (Bloomberg vs Forbes), 2028 president (wins election vs inaugurated), state winners (statewide votes vs
+  electoral votes, ME / NE), Chinese AI leaderboard read 2h apart. CPI, jobs, Fed, gas, diesel, Treasury, BRTI crypto,
+  awards: same source and strike.
+
+## Kalshi mention markets (research only; Dec 2026)
+
+Are "will X say W" markets (speeches, press briefings, earnings calls, sports broadcasts, TV shows) mispriced against
+the word's own base rate, enough for a taker after fee and spread? **NOT SUPPORTED.** `research/kalshi_mentions_fetch.py
+markets|candles|depth OUT`, then `research/kalshi_mentions.py run OUT` (rule in its docstring, hash 624c2383, fixed
+before any candle or outcome; data and `report.txt` in `/var/tmp/kalshi_mentions`).
+- Series: category `Mentions` on `/series` (470) or `MENTION` in the ticker: 505, 442 with settled markets. All
+  `quadratic`, `fee_multiplier` 1. Biggest: `KXTRUMPMENTION` (253M contracts settled), `KXWCMENTION` (World Cup, 146M),
+  `KXTRUMPSAY`, `KXTRUMPMENTIONB`, `KXNBAMENTION`, `KXNFLMENTION`, `KXMAMDANIMENTION`, `KXSECPRESSMENTION`,
+  `KXVANCEMENTION`, `KXFEDMENTION`; ~230 `KXEARNINGSMENTION*` (tag `Earnings`). 86,391 settled markets on 4,401
+  events (Jan 2025 - Nov 2026), ~1.2B contracts; mention volume peaked Jan-Jul 2026.
+- API: the word is `custom_strike.Word` (= `yes_sub_title`), phrased per event ("Ukraine" vs "Ukraine / Ukrainian",
+  "China (5+ times)"). Markets **close early when the word is said** (`can_close_early`), so YES markets close mid-event;
+  NO markets close at the end. No start time is published (`occurrence_datetime` is unreliable): the study anchors
+  on the event's earliest close. Each event has an "event does not qualify" leg (dropped). `/historical/markets?
+  series_ticker=` lists the old ones; per-market historical candles took ~3-4.5s an event at 3.3 req/s (2h for 1,504
+  events, 0 failures, 0 429s).
+- Test: events Jun 1 - Nov 30 2026 (27,895 markets, 1,535 events), train before Aug 20. Decisions 24h and 3h before the
+  anchor at the hourly candle (carried forward), bid >= 1c, spread <= 10c. Fair = the same series + word's earlier
+  hit rate shrunk to the series YES rate (k 2), n >= 3. 16 variants (time x YES/NO x edge 5-40%), 1 contract, held.
+  - **0 of 16 variants positive in train.** Pick D24 NO edge >= 5%: train -1.3% (t -0.4) -> test +2.5% +/- 5.3 (t 0.47),
+    halves -5.1% / +9.3%. Every YES variant loses 11-30% (t -2 to -7) in both periods.
+  - **The market beats the base rate**: Brier mid 0.164 / 0.151 vs base rate 0.200 / 0.203 (D24 / D3). Traders already
+    know the speaker, the event and the news; past hit rates are stale.
+- Calibration (mid): YES is overpriced by ~1.5-4c from 5c to 65c (D3: 5-10c mid 7.6% vs 4.2% realised, 20-35c 27.4% vs
+  23.5%, 50-65c 57.9% vs 53.9%); 65-95c is fair; 95-98c wins 98-99% (+1.5-2.5c, few losses). That bias is about the
+  size of half-spread + fee: every NO at 1 - bid returns -2% to +0.3% pooled by group (earnings, sports, politicians).
+- Word types (base rate, n >= 5): "rare" words (hit <= 20%) are the most overpriced (mid 17.8% vs 13.4%): their YES loses
+  33%, NO +2.0% (t 2.0) / +2.7% (t 3.3). **Post-hoc, not a pass**: rare-word NO split by time is train +2.6-2.8% (t
+  2.3-2.7), test +0.2% (t 0.1) at 24h and +2.8% (t 1.8) at 3h, with the loss-rate bound (18%) above break-even
+  (15-17%). Catchphrases (hit >= 80%) are fair (mid 78-80% vs 78-81%); NO on them loses 10-17%.
+- Capacity: median 5.3k contracts a market, 85k an event; traded in the 6h after the decision median 140 (24h) /
+  4.3k (3h). One live book snapshot (2 open events, 53 markets): median 29 at the best ask, 224 within 2c.
+- Conclusion: mention markets are priced better than base rates, with a mild YES (longshot-side) overpricing that
+  half-spread + fee eats. The rare-word NO lead could be a forward paper test; it isn't worth more on these data.
+
+## Leader / follower screen (research only; Dec 2 2026)
+
+One test for "which venue leads" on every linkable pair of Kalshi, global Polymarket and Polymarket US, generalizing
+`research/pmus_why_esports.py`. `research/leader_follower.py OUT` (rule in its docstring, hash 5a629b31, fixed before
+the module ran on any data; reads only data on disk; report `report.txt` + `rows.csv` in `/var/tmp/leader_follower`).
+- Data reused: `/var/tmp/pmus_sports` (US + global 1-minute histories, Kalshi candles for US sports), `pmus_niche`,
+  `pmus_soccer`, `lag_esports` / `lag_tennis` (Kalshi prints; linked to the US slug via `pmus_hist/links.parquet` for
+  esports and `copytrade_tennis.db` token0 for tennis: 2,118 / 3,146 markets on all three venues),
+  `kalshi_pmus_nonsports` (3,128 settled pairs). Not covered (nothing on disk): Kalshi vs anything for soccer / niche,
+  global vs anything for non-sports.
+- Method: minute grid; signal = 4c+ gap between two venues (one per market per 5 min); moves measured from **T+1 to
+  T+1+h** (one-minute skip, so print bounce and the up-to-120s-old global sample cancel; without it global "closes"
+  ~100% of every gap in the first minute in every sport). Follower = venue with >= 50% of the 15-min close (pooled,
+  delta-method SE clustered by match / event). Brier paired by match. CANDIDATE = 30+ matches, follower's 15-min move
+  t >= 3, leader's Brier no worse (within 2 SE), and the follower is tradable by a US person (Kalshi or PM US; "global
+  follows" is never a candidate).
+- **Controls all hold (METHOD VALID):** esports global vs US is a candidate (US follows, 79% +/- 6%, +1.17c, Brier
+  tie); every US-sports league and soccer global vs US are not (US sports pooled: global follows 77%, US more
+  accurate by 0.006 Brier; soccer: no follower move). Non-sports Kalshi vs US is a candidate as expected (US follows
+  98% +/- 1%, +1.18c, Kalshi more accurate), in climate, macro and politics separately.
+- Other findings: global follows Kalshi in US sports (76%, Kalshi more accurate: global is the stale venue there too);
+  Kalshi vs US in US sports has too few 4c+ gaps to say (508 matches, no follower move). Esports Kalshi vs global:
+  Kalshi follows (117%, +1.88c) but by Brier global was slightly *less* accurate than Kalshi's print VWAP (+0.0005 +/-
+  0.0002), so "leader less accurate" (the live lag test is the better evidence there). Niche: global follows in lower
+  tennis tiers; table tennis US follows but global is far less accurate; darts / minor esports / hockey no clear move.
+- **New candidates:**
+  - **Tennis, Kalshi vs PM US: PM US follows Kalshi** (231% +/- 79% of the close, +0.62c +/- 0.16 in 15 min, Kalshi
+    more accurate by 0.0008 +/- 0.0003; 2,688 matches). The one real new lead: a fixed-rule "buy PM US when cheaper
+    than Kalshi" tennis backtest on the same data, or the arb logger's tennis rows (`arb.db`), is the next step.
+    **Backtested Dec 2 2026: NOT SUPPORTED** (`research/kalshi_pmus_tennis.py OUT`, rule in its docstring, hash
+    59222b92; report `/var/tmp/kalshi_pmus_tennis/report.txt`). Fair = VWAP of Kalshi prints in the 60s before the US
+    minute's real time; signal / fills / fee exactly as the frozen esports rule (`pmus_backtest.trades`). 3,146 linked
+    markets, Kalshi prints Sep 7 - Nov 8. 60s, edge 4%, fill I: -0.5% +/- 0.6 (t -0.8, 2,559 matches), halves +1.3% /
+    -2.4%; fill W +1.2%; full fee -0.9%. Same code with global as the fair: -0.9%. Seen after the verdict, not a lead:
+    edges >= 20% +36% (607 matches) and every 70s / 6% variant positive (up to +8%, t 4.6), but returns rise with the
+    offset (look-ahead, as in the esports US backtest) and 4-20% edges all lose. A 0.6c follow is too small to pay
+    the spread and fee.
+  - Tennis, global vs PM US: US follows (61% +/- 12%, only +0.39c); the trade backtest already failed (+0.5%, t 0.8).
+  - Esports, Kalshi vs PM US: Kalshi "follows" at 52% +/- 7%: both follow global; no usable leader between them.

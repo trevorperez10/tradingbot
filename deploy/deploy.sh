@@ -40,7 +40,9 @@ ssh "$TARGET" "set -e
   sudo cp $APP/deploy/lagtrader.service $APP/deploy/lagtrader-settle.service $APP/deploy/lagtrader-settle.timer \
     $APP/deploy/lagtrader-dashboard.service $APP/deploy/pmus-logger.service \
     $APP/deploy/tax-ledger.service $APP/deploy/tax-ledger.timer \
-    $APP/deploy/pmus-tax-ledger.service $APP/deploy/pmus-tax-ledger.timer $APP/deploy/arb-logger.service /etc/systemd/system/
+    $APP/deploy/pmus-tax-ledger.service $APP/deploy/pmus-tax-ledger.timer $APP/deploy/arb-logger.service \
+    $APP/deploy/mm-logger.service $APP/deploy/mm-sim.service $APP/deploy/mm-sim.timer \
+    $APP/deploy/mmk-logger.service $APP/deploy/mmk-sim.service $APP/deploy/mmk-sim.timer /etc/systemd/system/
   sudo systemctl daemon-reload
   sudo systemctl enable lagtrader >/dev/null
   sudo systemctl enable --now lagtrader-settle.timer >/dev/null
@@ -52,6 +54,7 @@ ssh "$TARGET" "set -e
   sudo systemctl restart pmus-logger
   sudo systemctl enable arb-logger >/dev/null
   sudo systemctl restart arb-logger   # read-only arbitrage depth log
+  if [ -f /etc/tradingbot/pmus.env ]; then sudo systemctl enable mm-logger >/dev/null; sudo systemctl restart mm-logger; sudo systemctl enable --now mm-sim.timer >/dev/null; sudo systemctl enable mmk-logger >/dev/null; sudo systemctl restart mmk-logger; sudo systemctl enable --now mmk-sim.timer >/dev/null; fi   # resting-order test logs (need the US key)
   sudo systemctl enable lagtrader-dashboard >/dev/null
   sudo systemctl restart lagtrader-dashboard
   sleep 20

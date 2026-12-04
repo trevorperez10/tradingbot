@@ -42,6 +42,11 @@ book reads at most every 6s, a market every 30s, none within 3s of the price log
 logger's 429 count (pmus_status.limited) rising, pauses our US calls and doubles the gap. Kalshi meters tokens per IP
 (600 a window; a batched book read costs 10) and the lag bot reads books from the same IP: our Kalshi calls are >= 0.5s
 apart, pause whenever the headers show under half the budget left, and pause 60s after a 429.
+Paused Kalshi markets (since Dec 3 2026): Kalshi pauses some markets mid-match (ITF especially) and the book then sits
+frozen. In play, each episode records `k_book_age_s` (how long our reads saw Kalshi's top 3 levels a side unchanged) and,
+when that is >= STALE_S (60s), `k_trade_age_s` from `/markets/trades` (50 tokens); `k_stale` = 1 when both are >= 60s
+(or the tape can't be read). `--report` leaves stale episodes out. `--backfill-stale` flagged older rows from the trade
+tape alone (book age NULL).
 """
 from __future__ import annotations
 
@@ -74,6 +79,7 @@ GAP_MULT = 2.5
 US_MIN_GAP_S, K_MIN_GAP_S, MARKETS_GAP_S, K_RESERVE = 0.35, 0.5, 3.0, 0.5
 BOOK_MIN_S, BOOK_PER_MARKET_S = 6.0, 30.0
 THRESHOLD = 85.0
+STALE_S = 60.0              # in play: Kalshi book unchanged and no Kalshi trade this long -> k_stale (paused market)
 
 # group -> US sport slug, US seriesSlug prefixes (None = any), Kalshi series, three-way
 GROUPS: dict[str, dict[str, Any]] = {
@@ -114,7 +120,8 @@ CREATE TABLE IF NOT EXISTS arb_eps (
     k_px REAL, k_size REAL, us_px REAL, us_age_s REAL, margin_reb REAL, margin_full REAL,
     read_status TEXT, read_ts REAL, read_ms REAL, cdn TEXT, book_ts TEXT,
     us_best_px REAL, us_best_size REAL, n_best REAL, profit_best_reb REAL, profit_best_full REAL,
-    n_walk REAL, profit_walk_reb REAL, profit_walk_full REAL, still_there INTEGER
+    n_walk REAL, profit_walk_reb REAL, profit_walk_full REAL, still_there INTEGER,
+    k_book_age_s REAL, k_trade_age_s REAL, k_stale INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_arb_eps_ts ON arb_eps (ts);
 CREATE TABLE IF NOT EXISTS arb_links (
@@ -432,6 +439,11 @@ class ArbDB:
         self.conn = sqlite3.connect(path, timeout=30)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(arb_eps)")}
+        with self.conn:
+            for col, typ in (("k_book_age_s", "REAL"), ("k_trade_age_s", "REAL"), ("k_stale", "INTEGER")):
+                if col not in have:
+                    self.conn.execute(f"ALTER TABLE arb_eps ADD COLUMN {col} {typ}")
 
     def insert(self, table: str, row: dict, replace: bool = False) -> int:
         verb = "INSERT OR REPLACE" if replace else "INSERT"
@@ -500,6 +512,7 @@ class ArbLogger:
         self._pmus_conn: sqlite3.Connection | None = None
         self._pmus_checked = -1e18
         self.streak: dict[tuple, dict] = {}
+        self._k_seen: dict[str, tuple] = {}                   # Kalshi ticker -> (top of book, unchanged since)
         self.calls = {"us": 0, "kalshi": 0, "book": 0}
         self.episodes = self.limited = self.errors = self.rounds = 0
 
@@ -713,8 +726,43 @@ class ArbLogger:
         if not evs:
             return 0
         books = self.k_books([p.k_ticker for u in evs for p in self.links[u.slug].pairs])
+        self.note_books(books, self.wall())
         cadence = INPLAY_EVERY_S if phase == "in_play" else PRE_EVERY_S
         return sum(self.evaluate(u, books, phase, cadence) for u in evs)
+
+    def note_books(self, books: dict[str, OrderBook], now: float) -> None:
+        """Remember since when each Kalshi book's top 3 levels a side have been unchanged (as our reads saw them)."""
+        for t, ob in books.items():
+            sig = (tuple((lv.price, float(lv.size)) for lv in ob.yes_bids[:3]), tuple((lv.price, float(lv.size)) for lv in ob.yes_asks[:3]))
+            seen = self._k_seen.get(t)
+            if seen is None or seen[0] != sig:
+                self._k_seen[t] = (sig, now)
+
+    def k_last_trade_age(self, ticker: str, now: float) -> float | None:
+        """Seconds since the market's last Kalshi trade (public /markets/trades, 50 tokens), None if unknown."""
+        try:
+            tr = (self.k_get("/markets/trades", ticker=ticker, limit=1).get("trades") or [])
+        except Exception as exc:  # noqa: BLE001
+            self.errors += 1
+            log.debug("Kalshi trades failed: %s", str(exc)[:120])
+            return None
+        if not tr:
+            return 1e9
+        t = _ts(tr[0].get("created_time"))
+        return None if t is None else round(now - t, 1)
+
+    def staleness(self, ticker: str, phase: str, now: float) -> dict:
+        """In play only: a Kalshi book unchanged for STALE_S with no trade for STALE_S is a paused market showing a frozen
+        book (Dec 3 2026: two ITF matches were 76% of the tennis 'profit' that way). Trades are read only when the book
+        is old enough to matter. An unreadable trade tape counts as stale."""
+        seen = self._k_seen.get(ticker)
+        age = None if seen is None else round(now - seen[1], 1)
+        if phase != "in_play" or age is None:
+            return {"k_book_age_s": age}
+        if age < STALE_S:
+            return {"k_book_age_s": age, "k_stale": 0}
+        tage = self.k_last_trade_age(ticker, now)
+        return {"k_book_age_s": age, "k_trade_age_s": tage, "k_stale": int(tage is None or tage >= STALE_S)}
 
     def evaluate(self, u: USEvent, books: dict[str, OrderBook], phase: str, cadence: float) -> int:
         l = self.links[u.slug]
@@ -777,6 +825,7 @@ class ArbLogger:
                    last_ts=st["last"], ticks=st["n"], k_px=lv[0][0], k_size=lv[0][1], us_px=us_px,
                    us_age_s=round(st["last"] - l.us.fetched_ts, 2),
                    margin_reb=round(pair_margin(lv[0][0], us_px), 5), margin_full=round(pair_margin(lv[0][0], us_px, 1.0), 5))
+        row.update(self.staleness(p.k_ticker, phase, self.wall()))
         row.update(self.read_depth(p.outcome.market, leg, us_px, lv))
         return self.db.insert("arb_eps", row)
 
@@ -866,6 +915,55 @@ class ArbLogger:
             self.close(key)
 
 
+def last_print_before(prints: list[float], t: float) -> float | None:
+    import bisect
+    i = bisect.bisect_right(prints, t) - 1
+    return None if i < 0 else prints[i]
+
+
+def backfill_stale(db_path: str, session: requests.Session | None = None, sleep: Callable[[float], None] = time.sleep) -> int:
+    """One-off for in-play episodes logged before the flag: k_trade_age_s from Kalshi's public trade tape (the book's age
+    can't be recovered, so k_book_age_s stays NULL) and k_stale = no Kalshi trade for STALE_S before the episode.
+    Returns episodes updated. Run once; safe to rerun (only NULL k_stale rows)."""
+    session = session or requests.Session()
+    db = ArbDB(db_path)
+    try:
+        rows = db.conn.execute("SELECT id, k_ticker, ts FROM arb_eps WHERE phase='in_play' AND k_stale IS NULL").fetchall()
+        by: dict[str, list[tuple[int, float]]] = {}
+        for i, t, ts in rows:
+            by.setdefault(t, []).append((i, ts))
+        n = 0
+        for ticker, eps in by.items():
+            lo, hi = int(min(ts for _, ts in eps) - 6 * 3600), int(max(ts for _, ts in eps) + 1)
+            prints, cursor = [], None
+            for _ in range(50):
+                for attempt in range(6):
+                    r = session.get(KALSHI_API_BASE + "/markets/trades", params={k: v for k, v in dict(
+                        ticker=ticker, min_ts=lo, max_ts=hi, limit=1000, cursor=cursor).items() if v is not None}, timeout=15)
+                    if r.status_code != 429:
+                        break
+                    sleep(5 + 5 * attempt)
+                r.raise_for_status()
+                j = r.json()
+                prints += [x for x in (_ts(t.get("created_time")) for t in j.get("trades") or []) if x is not None]
+                cursor = j.get("cursor")
+                sleep(1.0)
+                if not cursor:
+                    break
+            prints.sort()
+            upd = []
+            for i, ts in eps:
+                last = last_print_before(prints, ts)
+                age = None if last is None else round(ts - last, 1)
+                upd.append((age, int(age is None or age >= STALE_S), i))
+            with db.conn:
+                db.conn.executemany("UPDATE arb_eps SET k_trade_age_s=?, k_stale=? WHERE id=?", upd)
+            n += len(upd)
+        return n
+    finally:
+        db.close()
+
+
 def report(db_path: str, since_ts: float = 0.0) -> str:
     """Per group and phase. Two-way Kalshi YES A and Kalshi NO B against the same US leg in the same round are one
     opportunity (they compete for the same US contracts): counted once, keeping the better one."""
@@ -881,6 +979,11 @@ def report(db_path: str, since_ts: float = 0.0) -> str:
     e = e.sort_values("best", ascending=False).drop_duplicates(["us_event", "us_market", "us_leg", "ts"])
     days = max((e.ts.max() - e.ts.min()) / 86400, 1 / 24)
     out.append(f"{days:.2f} days, {len(e)} episodes (equivalent orientations merged) on {e.us_event.nunique()} events")
+    stale = e["k_stale"].fillna(0).astype(int) == 1 if "k_stale" in e else pd.Series(False, index=e.index)
+    if stale.any():
+        out.append(f"left out: {int(stale.sum())} in-play episodes on a paused Kalshi market (book unchanged and no trade for "
+                   f"{STALE_S:.0f}s+), ${e.loc[stale, 'profit_walk_reb'].fillna(0).sum():.2f} of walked profit")
+    e = e[~stale]
     out.append("group    phase      eps/day events  margin  dur(s)  read  US size  $best/ep  $walk/ep  =>$/day best / walk / walk full fee")
     for (g, ph), x in e.groupby(["grp", "phase"]):
         ok = x[x.read_status.isin(["ok", "reused"])]
@@ -903,8 +1006,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--groups", nargs="*", default=list(GROUPS))
     p.add_argument("--lag-db", help="unused (kept so the old service line still starts)")
     p.add_argument("--report", action="store_true")
+    p.add_argument("--backfill-stale", action="store_true", help="flag paused-Kalshi episodes logged before Dec 3 2026")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.backfill_stale:
+        print(f"back-filled {backfill_stale(args.db)} episodes")
+        print(report(args.db))
+        return 0
     if args.report:
         print(report(args.db))
         return 0

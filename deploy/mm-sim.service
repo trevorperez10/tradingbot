@@ -1,0 +1,14 @@
+[Unit]
+Description=Score settled matches for the resting-order test (mm_sim.py --update): fills into mm.db, read-only otherwise
+
+[Service]
+Type=oneshot
+User=bot
+WorkingDirectory=/opt/tradingbot
+ExecStart=/opt/tradingbot/.venv/bin/python -u mm_sim.py --update --db /var/lib/tradingbot/mm.db --pmus-db /var/lib/tradingbot/pmus.db
+Nice=15
+MemoryMax=500M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true

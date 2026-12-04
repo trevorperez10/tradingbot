@@ -83,9 +83,13 @@ class FakeK:
         self.books = {}          # ticker -> payload
         self.gets = []
         self.headers = {}
+        self.trades = {}         # ticker -> ISO times, newest first
 
     def get(self, url, params=None, timeout=None):
         self.gets.append((url, params))
+        if url.endswith("/markets/trades"):
+            ts = self.trades.get(params["ticker"], [])[: params.get("limit", 1000)]
+            return Resp(200, {"trades": [{"created_time": t} for t in ts], "cursor": ""}, self.headers)
         if url.endswith("/markets"):
             return Resp(200, {"markets": self.markets.get(params["series_ticker"], []), "cursor": ""}, self.headers)
         if url.endswith("/markets/orderbooks"):
@@ -99,7 +103,7 @@ def world(tmp_path):
     clock, us, k = FakeClock(T), FakeUS(), FakeK()
     db = A.ArbDB(str(tmp_path / "arb.db"))
     lg = A.ArbLogger(db, None, k_session=k, session=us, groups=["nba", "soccer"], wall=clock, sleep=clock.tick)
-    return dict(lg=lg, db=db, clock=clock, us=us, k=k)
+    return dict(lg=lg, db=db, clock=clock, us=us, k=k, db_path=str(tmp_path / "arb.db"))
 
 
 def rows(db, table="arb_eps"):
@@ -294,3 +298,61 @@ def test_reading_pmus_db_many_times_opens_no_new_files(world, tmp_path):
         lg.us_logger_read_recently()
     assert fds() <= before
     lg.close_ro()
+
+
+def iso(t):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def test_a_frozen_kalshi_book_with_no_trades_is_flagged_and_left_out_of_the_report(world):
+    w, lg, clock = world, world["lg"], world["clock"]
+    setup_nba(w)
+    w["k"].books = {"KXNBAGAME-26NOV30SASMIL-SAS": k_book([(0.58, 50)], [(0.40, 50)]),
+                    "KXNBAGAME-26NOV30SASMIL-MIL": k_book([(0.36, 50)], [(0.38, 20), (0.37, 30)])}
+    w["us"].book = Resp(200, {"marketData": {"bids": [{"px": {"value": "0.30"}, "qty": "100"}],
+                                             "offers": [{"px": {"value": "0.32"}, "qty": "15"}], "transactTime": "t"}})
+    w["k"].trades = {"KXNBAGAME-26NOV30SASMIL-MIL": [iso(T - 600)], "KXNBAGAME-26NOV30SASMIL-SAS": [iso(T - 600)]}
+    lg.relink()
+    lg.cycle("in_play")                                    # first sight of the books
+    w["us"].events["basketball"][0]["markets"][0]["bestAskQuote"] = q(.40)   # no gap while the book sits frozen
+    for _ in range(25):
+        clock.tick(3)
+        lg.cycle("in_play")
+    w["us"].events["basketball"][0]["markets"][0]["bestAskQuote"] = q(.32)   # gap opens against a 75s-old Kalshi book
+    clock.tick(3)
+    lg.cycle("in_play")
+    clock.tick(3)
+    lg.cycle("in_play")
+    r = {(x["outcome"], x["k_side"]): x for x in rows(w["db"])}[("mil", "yes")]
+    assert r["k_stale"] == 1 and r["k_book_age_s"] >= 60 and r["k_trade_age_s"] >= 60
+    assert "left out:" in A.report(str(w["db_path"]))
+
+
+def test_a_moving_kalshi_book_is_not_flagged(world):
+    w, lg, clock = world, world["lg"], world["clock"]
+    setup_nba(w)
+    w["k"].books = {"KXNBAGAME-26NOV30SASMIL-SAS": k_book([(0.58, 50)], [(0.40, 50)]),
+                    "KXNBAGAME-26NOV30SASMIL-MIL": k_book([(0.36, 50)], [(0.38, 20), (0.37, 30)])}
+    w["us"].book = Resp(200, {"marketData": {"bids": [{"px": {"value": "0.30"}, "qty": "100"}],
+                                             "offers": [{"px": {"value": "0.32"}, "qty": "15"}], "transactTime": "t"}})
+    lg.relink()
+    lg.cycle("in_play")
+    clock.tick(3)
+    lg.cycle("in_play")
+    r = {(x["outcome"], x["k_side"]): x for x in rows(w["db"])}[("mil", "yes")]
+    assert r["k_stale"] == 0 and not any(g[0].endswith("/markets/trades") for g in w["k"].gets)
+
+
+def test_backfill_flags_old_episodes_from_the_trade_tape(tmp_path):
+    db = A.ArbDB(str(tmp_path / "arb.db"))
+    for i, (tk, ts) in enumerate((("K-1", T), ("K-2", T))):
+        db.insert("arb_eps", dict(grp="tennis", us_event=f"e{i}", k_ticker=tk, phase="in_play", ts=ts))
+    db.insert("arb_eps", dict(grp="tennis", us_event="p", k_ticker="K-1", phase="pre_match", ts=T))
+    db.close()
+    k = FakeK()
+    k.trades = {"K-1": [iso(T - 300), iso(T - 900)], "K-2": [iso(T - 5)]}
+    assert A.backfill_stale(str(tmp_path / "arb.db"), session=k, sleep=lambda s: None) == 2
+    c = sqlite3.connect(str(tmp_path / "arb.db"))
+    got = dict(c.execute("SELECT k_ticker, k_stale FROM arb_eps WHERE phase='in_play'").fetchall())
+    assert got == {"K-1": 1, "K-2": 0} and c.execute("SELECT k_stale FROM arb_eps WHERE phase='pre_match'").fetchone()[0] is None

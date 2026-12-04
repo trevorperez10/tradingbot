@@ -5,7 +5,7 @@
 set -euo pipefail
 TARGET=${1:?usage: deploy/status.sh user@host}
 ssh "$TARGET" "set -e
-  echo \"bot: \$(systemctl is-active lagtrader)   polymarket-us log: \$(systemctl is-active pmus-logger)   arb log: \$(systemctl is-active arb-logger)   dashboard: \$(systemctl is-active lagtrader-dashboard)   next settle: \$(systemctl show lagtrader-settle.timer -p NextElapseUSecRealtime --value)\"
+  echo \"bot: \$(systemctl is-active lagtrader)   polymarket-us log: \$(systemctl is-active pmus-logger)   arb log: \$(systemctl is-active arb-logger)   maker log: \$(systemctl is-active mm-logger)   kalshi maker log: \$(systemctl is-active mmk-logger)   dashboard: \$(systemctl is-active lagtrader-dashboard)   next settle: \$(systemctl show lagtrader-settle.timer -p NextElapseUSecRealtime --value)\"
   echo; journalctl -u lagtrader --no-pager -n 8 -o short-iso
   echo; sqlite3 -readonly -header -column /var/lib/tradingbot/lag_trades.db \"
     SELECT run_id, quotes, datetime(start, 'unixepoch') AS first_utc, datetime(last, 'unixepoch') AS last_utc
@@ -28,5 +28,7 @@ ssh "$TARGET" "set -e
            ORDER BY created_ts DESC LIMIT 5;\" 2>/dev/null || true
   echo; echo \"POLYMARKET US REAL MONEY: \$( [ -f /etc/tradingbot/pmus.env ] && echo ON || echo off )\$( [ -f /var/lib/tradingbot/PMUS_STOP ] && echo ', PMUS_STOP file present' )\"
   echo; echo 'POLYMARKET US LOG'; [ -f /var/lib/tradingbot/pmus.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python pmus_trader.py --report --db /var/lib/tradingbot/pmus.db) || echo 'not started'
+  echo; echo 'RESTING-ORDER (MAKER) TEST LOG'; [ -f /var/lib/tradingbot/mm.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python mm_logger.py --report --db /var/lib/tradingbot/mm.db) || echo 'not started'
+  echo; echo 'KALSHI-ANCHORED MAKER TEST'; [ -f /var/lib/tradingbot/mmk.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python mmk_logger.py --report --db /var/lib/tradingbot/mmk.db && sudo -u bot .venv/bin/python mmk_sim.py --db /var/lib/tradingbot/mmk.db | tail -2) || echo 'not started'
   echo; echo 'KALSHI + POLYMARKET US ARBITRAGE LOG'; [ -f /var/lib/tradingbot/arb.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python arb_logger.py --report --db /var/lib/tradingbot/arb.db) || echo 'not started'
   echo; df -h /var/lib/tradingbot | tail -1; ls -lh /var/lib/tradingbot/lag_trades.db"
