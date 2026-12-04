@@ -167,3 +167,52 @@ def test_main_end_to_end_with_mocks(tmp_path, capsys):
     # One winner per event: same outcome -> same result, other outcome -> opposite.
     winners = df.assign(winner=df["outcome_index"].where(df["won"] == 1, 1 - df["outcome_index"]))
     assert (winners.groupby("event_id")["winner"].nunique() == 1).all()
+
+
+class FlakyKalshi(StubKalshi):
+    """Fails every third order-book read, like a flaky network."""
+    def __init__(self, *books):
+        super().__init__(*books)
+        self.n = 0
+
+    def get_orderbook(self, ticker):
+        self.n += 1
+        if self.n % 3 == 0:
+            raise TimeoutError("read timed out")
+        return super().get_orderbook(ticker)
+
+
+def test_order_book_errors_skip_the_market_not_the_run(db):
+    trader, clock = make_trader(FlakyKalshi([BookLevel(0.50, 1000)]), db,
+                                sizing=SizingConfig(fee_rate=0.0, max_stake=10.0), max_exposure_per_ticker=50.0)
+    trader.run(20)
+    assert trader.summary.skips["book_error"] >= 3
+    assert trader.summary.ticks >= 10 and trader.summary.fills > 0
+
+
+def test_persistent_edge_stops_at_one_kelly_position(db):
+    # Quarter Kelly here is $50 (1000 * 0.25 * 0.2); the exposure cap is far higher, so only Kelly can stop it.
+    trader, _ = make_trader(StubKalshi([BookLevel(0.50, 1000)]), db,
+                            sizing=SizingConfig(fee_rate=0.0, max_stake=20.0), max_exposure_per_ticker=500.0)
+    trader.run(60)
+    assert sum(r["total_cost"] for r in db.open_trades()) == pytest.approx(50.0)
+    assert trader.summary.skips["kelly"] >= 1
+
+
+def test_resuming_a_run_keeps_exposure_and_cash(db):
+    first, _ = make_trader(StubKalshi([BookLevel(0.50, 1000)]), db)
+    first.run_id = "resume-me"
+    first.tick()
+    clock = SimClock()
+    again = PaperTrader(StubOdds(), StubKalshi([BookLevel(0.50, 1000)]), db, TraderConfig(sizing=NO_FEE),
+                        clock=clock, sleep=clock.sleep, seed=0, run_id="resume-me")
+    assert again.exposure == {TICKER: pytest.approx(50.0)} and again.cash == pytest.approx(950.0)
+    assert again.tick() == [] and sum(r["total_cost"] for r in db.open_trades("resume-me")) == pytest.approx(50.0)
+
+
+def test_min_fair_skips_underdog_sides(db):
+    # StubOdds: side A fair 0.60. A floor of 0.65 makes A an "underdog" for this test.
+    trader, _ = make_trader(StubKalshi([BookLevel(0.50, 100)]), db, min_fair=0.65)
+    assert trader.tick() == [] and trader.summary.skips["below_min_fair"] == 1
+    trader2, _ = make_trader(StubKalshi([BookLevel(0.50, 100)]), db, min_fair=0.55)
+    assert len(trader2.tick()) == 1

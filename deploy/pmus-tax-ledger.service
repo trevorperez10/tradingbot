@@ -1,0 +1,17 @@
+[Unit]
+Description=Archive Polymarket US real-money activity and write its tax ledger (pmus_tax_ledger.py, read-only)
+After=network-online.target
+Wants=network-online.target
+# Only when the user's Polymarket US key is installed (deploy/enable_pmus.sh).
+ConditionPathExists=/etc/tradingbot/pmus.env
+
+[Service]
+Type=oneshot
+User=bot
+WorkingDirectory=/opt/tradingbot
+EnvironmentFile=/etc/tradingbot/pmus.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u pmus_tax_ledger.py --dir /var/lib/tradingbot/tax-pmus
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true

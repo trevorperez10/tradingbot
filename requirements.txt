@@ -3,3 +3,6 @@ websockets
 pandas
 pydantic
 numpy
+streamlit
+rapidfuzz
+cryptography

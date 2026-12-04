@@ -1,0 +1,29 @@
+[Unit]
+Description=Paper Desk dashboard for the lag test (Streamlit, localhost only; view through an SSH tunnel)
+After=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+Environment=DASHBOARD_DB=/var/lib/tradingbot/lag_trades.db
+Environment=DASHBOARD_READONLY=1
+Environment=DASHBOARD_PMUS_DB=/var/lib/tradingbot/pmus.db
+Environment=DASHBOARD_ARB_DB=/var/lib/tradingbot/arb.db
+Environment=DASHBOARD_MM_DB=/var/lib/tradingbot/mm.db
+Environment=DASHBOARD_MMK_DB=/var/lib/tradingbot/mmk.db
+# 127.0.0.1 only: nothing is exposed to the internet. Reach it with
+#   ssh -N -L 8501:127.0.0.1:8501 root@HOST   then open http://localhost:8501
+ExecStart=/opt/tradingbot/.venv/bin/streamlit run dashboard.py --server.address 127.0.0.1 --server.port 8501 \
+  --server.headless true --browser.gatherUsageStats false --server.fileWatcherType none
+Restart=always
+RestartSec=10
+# The paper bot comes first: cap the dashboard's memory and give it lower CPU priority.
+MemoryMax=900M
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

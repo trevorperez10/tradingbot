@@ -1,0 +1,28 @@
+[Unit]
+Description=Kalshi vs Polymarket in-play lag paper test (lagtrader.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+# One session (run id) per day; systemd starts the next one when it ends, and after any crash.
+# --shadow: also log the orders a live bot would send (shadow.py). Nothing is ever sent; no credentials here.
+# Demo exchange (fake money): deploy/enable_demo.sh writes /etc/tradingbot/demo.env with the demo key and
+# DEMO_FLAG=--demo. Without that file $DEMO_FLAG is empty and the bot stays shadow-only (sends nothing).
+# Real money (tiny live stage): deploy/enable_live.sh writes /etc/tradingbot/live.env with the production key and
+# LIVE_FLAG=--real-money (and removes demo.env: the two are exclusive). Halt: touch /var/lib/tradingbot/LIVE_STOP.
+EnvironmentFile=-/etc/tradingbot/demo.env
+EnvironmentFile=-/etc/tradingbot/live.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u lagtrader.py --seconds 86400 --db /var/lib/tradingbot/lag_trades.db --shadow $DEMO_FLAG $LIVE_FLAG
+Restart=always
+RestartSec=30
+# lagtrader turns SIGTERM into a clean stop: buffered quotes are flushed and the run is recorded.
+TimeoutStopSec=60
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

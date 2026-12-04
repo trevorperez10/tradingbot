@@ -1,0 +1,26 @@
+[Unit]
+Description=Kalshi books + Polymarket US socket for the Kalshi-anchored resting-order test (mmk_logger.py), read-only
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+# Public Kalshi book reads + the Polymarket US market-data WebSocket, no order code. The US markets socket needs the user's API key in its handshake
+# (read-only use, like mm-logger); without /etc/tradingbot/pmus.env the service fails to start and nothing else
+# is affected. Writes only mmk.db. Ends after a day and restarts.
+EnvironmentFile=/etc/tradingbot/pmus.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u mmk_logger.py --seconds 86400 --db /var/lib/tradingbot/mmk.db
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+# The trading bots come first.
+Nice=10
+MemoryMax=700M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -62,6 +62,14 @@ def test_settle_win_and_loss(db):
     assert (l["status"], l["won"], l["payout"]) == ("settled", 0, 0.0)
 
 
+def test_settle_voided_at_a_payout_per_contract(db):
+    t = make_trade()
+    db.insert(t)
+    assert db.settle(t.trade_id, None, T0, payout_per_contract=0.32) == pytest.approx(40 * 0.32 - 20.70)
+    r = db.get(t.trade_id)
+    assert (r["status"], r["won"], r["payout"]) == ("settled", None, pytest.approx(12.8))
+
+
 def test_settle_twice_or_unknown_raises(db):
     t = make_trade()
     db.insert(t)

@@ -18,6 +18,7 @@ By default the run uses a simulated clock: sleeps advance time instantly, so a
 from __future__ import annotations
 
 import argparse
+import logging
 import time
 import uuid
 from collections import Counter
@@ -31,9 +32,11 @@ import engine
 import view_logs
 from database import PaperTrade, TradeDB
 from engine import SizingConfig, SizingResult
-from kalshi_client import KalshiClient, KalshiMarket, MockKalshiClient, OrderBook
+from kalshi_client import KalshiClient, KalshiMarket, KalshiRestClient, MockKalshiClient, OrderBook
 from mock_world import MockWorld
 from odds_client import MockOddsClient, OddsClient, SharpMarket
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,8 @@ class TraderConfig:
     latency_range: tuple[float, float] = (1.0, 1.5)
     poll_interval: float = 1.0
     sports: tuple[str, ...] | None = ("tennis", "esports")
+    max_edge: float | None = None           # skip when the best ask's edge is above this (likely a stale fair value)
+    min_fair: float | None = None           # skip sides whose fair value is below this (underdogs)
 
     def __post_init__(self):
         lo, hi = self.latency_range
@@ -134,8 +139,14 @@ class PaperTrader:
         sleep: Callable[[float], None] = time.sleep,
         seed: int | None = None,
         run_id: str | None = None,
+        recheck: Callable[[SharpMarket], SharpMarket | None] | None = None,
+        on_quote: Callable[[KalshiMarket, SharpMarket, OrderBook], None] | None = None,
+        on_execute: Callable[[Signal, OrderBook | None], None] | None = None,
     ):
         self.odds, self.kalshi, self.db, self.config = odds, kalshi, db, config
+        self.recheck = recheck  # optional fresh price for a signal found against a cached line
+        self.on_quote = on_quote  # optional observer of every Kalshi vs book comparison
+        self.on_execute = on_execute  # optional observer of each signal when its order arrives, with the book then
         self.clock, self.sleep = clock, sleep
         self.rng = np.random.default_rng(seed)
         self.run_id = run_id or uuid.uuid4().hex[:8]
@@ -143,8 +154,8 @@ class PaperTrader:
         self.cash = config.bankroll
         # Scoped to this run: mock event ids repeat across runs with different seeds.
         self.exposure: dict[str, float] = db.open_exposure_by_ticker(self.run_id)
-        # Real Kalshi markets need a mapping layer to fill event_id/outcome_index.
-        self.markets = [m for m in kalshi.list_markets() if m.event_id is not None]
+        self.cash -= sum(self.exposure.values())  # non-zero only when resuming a run with open trades
+        self.markets = self._linked_markets()
         self._t0 = clock()
         self._wall0 = datetime.now(timezone.utc)
 
@@ -163,7 +174,16 @@ class PaperTrader:
         self.summary.ticks += 1
         return self.execute(self.scan())
 
+    def _linked_markets(self) -> list[KalshiMarket]:
+        # Only markets linked to a sharp event (event_id/outcome_index set) are tradable.
+        return [m for m in self.kalshi.list_markets() if m.event_id is not None]
+
+    def _fair(self, sm: SharpMarket) -> list[float] | tuple[float, ...]:
+        cached = getattr(self.odds, "fair_probs", None)  # BudgetedOddsClient caches devigged probs
+        return (cached(sm.event_id) if callable(cached) else None) or sm.fair_probs
+
     def scan(self) -> list[Signal]:
+        self.markets = self._linked_markets()  # live links change as matches enter the window
         sharp = {m.event_id: m for m in self.odds.get_markets(self.config.sports)}
         signals = []
         for market in self.markets:
@@ -175,12 +195,38 @@ class PaperTrader:
             if room < 0.01:
                 self.summary.skips["exposure_cap"] += 1
                 continue
-            book = self.kalshi.get_orderbook(market.ticker)
-            fair = sm.fair_probs[market.outcome_index]
-            order = engine.size_order(fair, book.yes_asks, self.cash, replace(self.config.sizing, max_stake=room))
+            book = self._read_book(market.ticker)
+            if book is None:
+                continue
+            fair = self._fair(sm)[market.outcome_index]
+            if self.on_quote is not None:
+                self.on_quote(market, sm, book)
+            if self.config.min_fair is not None and fair < self.config.min_fair:
+                self.summary.skips["below_min_fair"] += 1
+                continue
+            best = book.best_ask
+            if (self.config.max_edge is not None and best is not None
+                    and engine.edge(fair, best + engine.fee_per_contract(best, self.config.sizing.fee_rate))
+                    > self.config.max_edge):
+                self.summary.skips["above_max_edge"] += 1
+                continue
+            order = engine.size_order(fair, book.yes_asks, self.cash, replace(self.config.sizing, max_stake=room),
+                                          existing_cost=self.exposure.get(market.ticker, 0.0))
             if not order.should_trade:
                 self.summary.skips[order.reason] += 1
                 continue
+            if self.recheck is not None:
+                sm = self.recheck(sm)
+                if sm is None:
+                    self.summary.skips["recheck_no_line"] += 1
+                    continue
+                fair = sm.fair_probs[market.outcome_index]
+                order = engine.size_order(fair, book.yes_asks, self.cash,
+                                          replace(self.config.sizing, max_stake=room),
+                                          existing_cost=self.exposure.get(market.ticker, 0.0))
+                if not order.should_trade:
+                    self.summary.skips[f"recheck_{order.reason}"] += 1
+                    continue
             signals.append(Signal(market, sm, fair, book, order, self.clock(),
                                   float(self.rng.uniform(*self.config.latency_range))))
         self.summary.signals += len(signals)
@@ -191,11 +237,16 @@ class PaperTrader:
         for sig in sorted(signals, key=lambda s: s.signal_time + s.latency):
             self.sleep(max(0.0, sig.signal_time + sig.latency - self.clock()))
             ticker = sig.market.ticker
-            book = self.kalshi.get_orderbook(ticker)
+            book = self._read_book(ticker)
+            if self.on_execute is not None:
+                self.on_execute(sig, book)
+            if book is None:
+                continue
             limit = max(price for price, _ in sig.order.fills)
             asks = [lvl for lvl in book.yes_asks if lvl.price <= limit + 1e-9]
             budget = min(sig.order.total_cost, self._room(ticker))
-            fill = engine.size_order(sig.fair_prob, asks, self.cash, replace(self.config.sizing, max_stake=budget))
+            fill = engine.size_order(sig.fair_prob, asks, self.cash, replace(self.config.sizing, max_stake=budget),
+                                      existing_cost=self.exposure.get(ticker, 0.0))
             if not fill.should_trade:
                 self.summary.skips[f"after_latency:{fill.reason}"] += 1
                 continue
@@ -216,6 +267,15 @@ class PaperTrader:
         self.summary.pnl = round(self.summary.pnl, 2)
         return n
 
+    def _read_book(self, ticker: str) -> OrderBook | None:
+        """One market's network trouble skips that market for this tick instead of ending the run."""
+        try:
+            return self.kalshi.get_orderbook(ticker)
+        except Exception as exc:
+            self.summary.skips["book_error"] += 1
+            log.warning("order book %s failed: %s", ticker, exc)
+            return None
+
     def _room(self, ticker: str) -> float:
         return min(self.config.sizing.max_stake,
                    self.config.max_exposure_per_ticker - self.exposure.get(ticker, 0.0))
@@ -234,6 +294,7 @@ class PaperTrader:
             outcome_name=sig.sharp.outcomes[i],
             sport=sig.sharp.sport,
             sharp_book=sig.sharp.book,
+            sharp_source=sig.sharp.sharp_source,
             sharp_odds=sig.sharp.decimal_odds[i],
             fair_prob=sig.fair_prob,
             signal_ask=sig.book.best_ask,
@@ -253,7 +314,7 @@ class PaperTrader:
         s = self.summary
         s.fills += 1
         s.contracts += fill.contracts
-        s.cost = round(s.cost + fill.total_cost, 2)
+        s.cost = round(s.cost + fill.total_cost, 4)
         return trade.trade_id
 
 
@@ -313,7 +374,28 @@ def main(argv: list[str] | None = None) -> list[RunSummary]:
                    help="log-odds noise on mock sharp quotes (0 = sharp book is the truth)")
     p.add_argument("--kalshi-lag", type=float, default=30.0, help="mock Kalshi lag time constant, seconds")
     p.add_argument("--no-settle", action="store_true", help="leave trades open at the end")
+    live = p.add_argument_group("live esports (OddsPapi Pinnacle vs Kalshi; needs ODDSPAPI_API_KEY)")
+    live.add_argument("--live", action="store_true", help="paper trade live markets instead of the mocks")
+    live.add_argument("--games", nargs="+", default=["cs2"], choices=["lol", "cs2", "dota2", "valorant"])
+    live.add_argument("--sharp-interval", type=float, default=450.0,
+                      help="seconds between OddsPapi checks (default 450 = 7.5 min)")
+    live.add_argument("--kalshi-poll", type=float, default=1.5, help="seconds between Kalshi order-book scans")
+    live.add_argument("--window-hours", type=float, default=2.0, help="trade matches starting within N hours")
+    live.add_argument("--min-quota", type=int, default=10, help="halt OddsPapi calls below this many left")
+    live.add_argument("--max-sharp-requests", type=int, default=12, help="OddsPapi request cap per session")
+    live.add_argument("--settle-live", action="store_true",
+                      help="only settle open live trades from Kalshi market results, then exit")
     args = p.parse_args(argv)
+    if args.live or args.settle_live:
+        import logging
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        import live as live_mode  # deferred: live imports this module
+        if args.settle_live:
+            with TradeDB(args.db) as db:
+                n, pnl = live_mode.settle_live_trades(db, KalshiRestClient())
+            print(f"settled {n} live trade(s), P&L ${pnl:+,.2f}")
+            return []
+        return [live_mode.run_live(args)]
     if args.seeds < 1:
         p.error("--seeds must be >= 1")
 

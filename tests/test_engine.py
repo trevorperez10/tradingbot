@@ -92,10 +92,12 @@ def test_devig_random_markets_always_normalize():
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("price, contracts, fee", [
-    (0.50, 100, 1.75),   # exact; guards against float noise ceiling to 1.76
-    (0.50, 1, 0.02),     # 0.0175 rounds up
-    (0.99, 1, 0.01),     # 0.000693 rounds up to a full cent
-    (0.30, 10, 0.15),    # 0.147 -> 0.15
+    (0.50, 100, 1.75),   # exact; guards against float noise ceiling an extra tick
+    (0.50, 1, 0.0175),   # exact at $0.0001 (was 0.02 under the old cent round-up)
+    (0.99, 1, 0.0007),   # 0.000693 rounds up to the next $0.0001
+    (0.30, 10, 0.147),
+    (0.61, 15, 0.2498),  # 0.24979 -> 0.2498
+    (0.39, 8, 0.1333),   # a real fill: 8 @ 0.39 was charged $0.1333 (0.133224)
     (0.50, 0, 0.0),
 ])
 def test_kalshi_taker_fee(price, contracts, fee):
@@ -188,9 +190,9 @@ def test_size_kelly_bound_with_fees():
     r = size_order(0.60, [BookLevel(0.50, 1000)], 1000, SizingConfig(max_stake=500))
     assert r.contracts == 82
     assert r.stake == pytest.approx(41.00)
-    assert r.fee == pytest.approx(1.44)        # ceil(1.435)
-    assert r.total_cost == pytest.approx(42.44)
-    assert r.edge == pytest.approx(0.60 * 82 / 42.44 - 1)
+    assert r.fee == pytest.approx(1.435)       # 0.07 * 82 * 0.25, exact at $0.0001
+    assert r.total_cost == pytest.approx(42.435)
+    assert r.edge == pytest.approx(0.60 * 82 / 42.435 - 1)
 
 
 def test_size_max_stake_bound():
@@ -243,11 +245,20 @@ def test_size_fees_remove_thin_edge():
     assert r.reason == "no_edge"
 
 
-def test_size_fee_rounding_kills_one_lot_trade():
-    # Unrounded fee gives 4.3% edge; the 1-contract fee rounds 0.0175 -> 0.02, leaving 3.8%.
+def test_size_one_lot_trade_survives_exact_fees():
+    # Unrounded fee gives 4.3% edge. The old cent round-up (0.0175 -> 0.02) left 3.8% and blocked it as
+    # fee_rounding; Kalshi charges 0.0175, so it trades.
     r = size_order(0.54, [BookLevel(0.50, 1000)], 60)
-    assert not r.should_trade
-    assert r.reason == "fee_rounding"
+    assert r.should_trade and r.fee == pytest.approx(0.0175 * r.contracts)
+
+
+def test_size_fee_rounding_still_guards_the_threshold():
+    # Edge exactly at the minimum before rounding: a $0.0001 round-up can still push it under.
+    fair = 1.04 * (0.50 + 0.07 * 0.25) + 1e-7
+    r = size_order(fair, [BookLevel(0.50, 3)], 60, SizingConfig(min_edge=0.04))
+    assert r.reason in ("fee_rounding", "kelly", "depth")
+    if r.should_trade:
+        assert r.edge >= 0.04 - 1e-9
 
 
 def test_size_kelly_too_small_for_one_contract():
@@ -309,3 +320,19 @@ def test_size_invariants_on_random_books():
         assert r.edge >= cfg.min_edge - 1e-9
         # Quarter Kelly never exceeds a quarter of the bankroll.
         assert r.total_cost <= 0.25 * bankroll + 0.01 * len(r.fills)
+
+
+def test_kelly_sizes_the_position_not_each_order():
+    # Quarter Kelly on $1000 at 0.50 vs 0.60 fair is $50 for the whole position.
+    cfg = SizingConfig(max_stake=500, **NO_FEE)
+    first = size_order(0.60, [BookLevel(0.50, 40)], 1000, cfg)
+    assert first.total_cost == pytest.approx(20.0)
+    second = size_order(0.60, [BookLevel(0.50, 1000)], 980, cfg, existing_cost=20.0)
+    assert second.total_cost == pytest.approx(30.0) and second.reason == "kelly"
+    third = size_order(0.60, [BookLevel(0.50, 1000)], 950, cfg, existing_cost=50.0)
+    assert not third.should_trade and third.reason == "kelly"
+
+
+def test_existing_position_above_kelly_blocks_more_buying():
+    r = size_order(0.5603, [BookLevel(0.52, 500)], 950, SizingConfig(), existing_cost=49.65)
+    assert not r.should_trade and r.reason == "kelly"

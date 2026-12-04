@@ -107,6 +107,14 @@ def report(trades: pd.DataFrame, runs: pd.DataFrame) -> str:
               fmt(s["cost"], "usd"), fmt(s["pnl"], "pnl"), fmt(s["roi"], "pct"), fmt(s["exp_roi"], "pct")]
              for sport, s in ((sp, metrics.summarize(g, bankroll)) for sp, g in trades.groupby("sport"))],
         ), ""]
+    if len(trades) and "sharp_source" in trades:
+        by_source = trades.groupby(trades["sharp_source"].fillna("unknown"))
+        out += ["## By price source", "", md_table(
+            ["source", "trades", "win%", "exp win%", "cost", "P&L", "ROI", "exp edge"],
+            [[source, str(s["trades"]), fmt(s["win_rate"], "rate"), fmt(s["exp_win_rate"], "rate"),
+              fmt(s["cost"], "usd"), fmt(s["pnl"], "pnl"), fmt(s["roi"], "pct"), fmt(s["exp_roi"], "pct")]
+             for source, s in ((n, metrics.summarize(g, bankroll)) for n, g in by_source)],
+        ), ""]
     return "\n".join(out).rstrip()
 
 

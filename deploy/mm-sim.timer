@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly scoring for the resting-order test
+
+[Timer]
+OnCalendar=*:20
+Persistent=true
+
+[Install]
+WantedBy=timers.target
