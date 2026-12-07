@@ -176,6 +176,38 @@ def db_mtime(path: str) -> float:
     return max((os.path.getmtime(p) for p in (path, path + "-wal") if os.path.exists(p)), default=0.0)
 
 
+def time_bucket(seconds: float) -> int:
+    """A cache key that changes every `seconds`. The live logs write every second, so their mtime would miss the cache
+    on every page run; summaries that only change hourly (the maker tests) are keyed on this instead."""
+    return int(time.time() // seconds)
+
+
+def first_rowid_since(con: sqlite3.Connection, table: str, since: float) -> int | None:
+    """Smallest rowid whose ts >= since, by binary search on rowid. The loggers append rows in time order (checked
+    Dec 7 2026), so this replaces a `WHERE ts >= ?` full scan of a multi-GB table (~20s) with ~30 index lookups."""
+    hi = con.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0]
+    if hi is None:
+        return None
+    last = con.execute(f"SELECT ts FROM {table} WHERE rowid = ?", (hi,)).fetchone()
+    if last is None or last[0] < since:
+        return None
+    lo = con.execute(f"SELECT MIN(rowid) FROM {table}").fetchone()[0]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        r = con.execute(f"SELECT ts FROM {table} WHERE rowid >= ? ORDER BY rowid LIMIT 1", (mid,)).fetchone()
+        if r[0] >= since:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def rows_since(con: sqlite3.Connection, table: str, since: float) -> int:
+    """Rows written since `since` (rowids are contiguous: the logs never delete)."""
+    first = first_rowid_since(con, table, since)
+    return 0 if first is None else con.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0] - first + 1
+
+
 def ordered_settled(trades: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
     """Settled trades in run order, then fill order, with cumulative P&L. Simulated runs
     overlap in wall time, so a trade sequence is the honest x-axis across runs."""
@@ -1858,8 +1890,8 @@ def mmk_db() -> str | None:
     return max(found, key=db_mtime) if found else None
 
 
-@st.cache_data(ttl=30, show_spinner=False, max_entries=2)
-def load_mmk(path: str, mtime: float) -> dict:
+@st.cache_data(ttl=120, show_spinner=False, max_entries=2)
+def load_mmk(path: str, bucket: int) -> dict:
     """Kalshi-anchored maker log health plus stored cells (mk_fills, written hourly by `mmk_sim.py --update`)."""
     out: dict = {"status": None, "start": None, "links": {}, "day": {}, "scored": 0, "cells": {}, "control": {}}
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
@@ -1872,7 +1904,7 @@ def load_mmk(path: str, mtime: float) -> dict:
             out["status"] = dict(zip(("started_ts", "updated_ts", "links", "errors"), row))
         out["start"] = con.execute("SELECT MIN(ts) FROM mm_conn").fetchone()[0]
         since = time.time() - 86400
-        out["day"] = {t: con.execute(f"SELECT COUNT(*) FROM {t} WHERE ts >= ?", (since,)).fetchone()[0] for t in ("mk_k", "mm_us_trades")}
+        out["day"] = {t: rows_since(con, t, since) for t in ("mk_k", "mm_us_trades")}
         out["links"] = dict(con.execute("SELECT grp, COUNT(*) FROM mk_links WHERE seen_ts >= ? GROUP BY grp", (since,)).fetchall())
         out["scored"] = con.execute("SELECT COUNT(*) FROM mk_scored").fetchone()[0] if "mk_scored" in tables else 0
     finally:
@@ -1881,6 +1913,22 @@ def load_mmk(path: str, mtime: float) -> dict:
     out["control"] = mmk_sim.stored_cells(path, control=True)
     out["two"] = mmk_sim.stored_cells(path, two_sided=True)
     return out
+
+
+@st.cache_data(ttl=7200, show_spinner=False, max_entries=2)
+def mmk_round_trips(path: str, scored_key: tuple) -> dict:
+    """Round-trip split of each two-sided cell. mmk_sim.round_trips takes ~14s on the server's data, and its input only
+    changes when the hourly scorer adds matches, so it is keyed on what was scored rather than on the clock."""
+    return {key: mmk_sim.round_trips(f) for key, f in mmk_sim.stored_cells(path, two_sided=True).items()}
+
+
+def mmk_scored_key(path: str) -> tuple:
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        return tuple(con.execute(f"SELECT MAX(rowid) FROM {t}").fetchone()[0] for t in ("mk_scored", "mk_fills2") if t in tables)
+    finally:
+        con.close()
 
 
 def mmk_view(path: str | None) -> None:
@@ -1892,7 +1940,7 @@ def mmk_view(path: str | None) -> None:
     if path is None:
         st.info("No Kalshi-anchored log here. The server writes `/var/lib/tradingbot/mmk.db` (set `DASHBOARD_MMK_DB`).")
         return
-    d = load_mmk(path, db_mtime(path))
+    d = load_mmk(path, time_bucket(60))
     stat = d["status"]
     if stat is None:
         st.info("The Kalshi-anchored logger hasn't written to this database yet.")
@@ -1933,9 +1981,10 @@ def mmk_view(path: str | None) -> None:
                 f"capped at {mmk_sim.MAX_NET} contracts net, no 35% floor. Its own rule (fixed Dec 3 2026 before any result) and verdict.")
     v2 = mmk_sim.verdict(d["two"], d["start"] or float(stat["started_ts"]), time.time())
     rows2 = []
+    trips = mmk_round_trips(path, mmk_scored_key(path))
     for (k, lat), f in d["two"].items():
         s = mm_sim.cell_stats(f)
-        rt = mmk_sim.round_trips(f)
+        rt = trips.get((k, lat)) or mmk_sim.round_trips(f)
         r = {"K": f"{k * 100:.0f}c", "LAT (s)": lat, "Events": s["matches"], "Fills": s["fills"], "Matched": None,
              "Held P&L": None, "Held ROI": None, "± (by event)": None, "Round-trip P&L": None, "Leftover P&L": None, "Markout 300s": None}
         if s["matches"]:
@@ -1951,8 +2000,8 @@ def mmk_view(path: str | None) -> None:
                f"{mmk_sim.PRIMARY_LAT}s). Matched = share of contracts paired into round trips; Leftover = the inventory held to the result.")
 
 
-@st.cache_data(ttl=30, show_spinner=False, max_entries=2)
-def load_mm(path: str, mtime: float) -> dict:
+@st.cache_data(ttl=120, show_spinner=False, max_entries=2)
+def load_mm(path: str, bucket: int) -> dict:
     """Logger health plus every stored cell (mm_fills, written hourly by `mm_sim.py --update`). Never runs the simulation."""
     out: dict = {"status": None, "start": None, "drops": 0, "day": {}, "delay_g": None, "delay_us": None, "scored": 0, "cells": {}}
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
@@ -1966,8 +2015,10 @@ def load_mm(path: str, mtime: float) -> dict:
         out["start"] = con.execute("SELECT MIN(ts) FROM mm_conn").fetchone()[0]
         out["drops"] = con.execute("SELECT COUNT(*) FROM mm_conn WHERE up = 0 AND note NOT IN ('links changed', 'stop')").fetchone()[0]
         since = time.time() - 86400
-        out["day"] = {t: con.execute(f"SELECT COUNT(*) FROM {t} WHERE ts >= ?", (since,)).fetchone()[0] for t in ("mm_g", "mm_us", "mm_us_trades")}
-        out["day"]["markets"] = con.execute("SELECT COUNT(DISTINCT slug) FROM mm_us_trades WHERE ts >= ?", (since,)).fetchone()[0]
+        out["day"] = {t: rows_since(con, t, since) for t in ("mm_g", "mm_us", "mm_us_trades")}
+        first = first_rowid_since(con, "mm_us_trades", since)
+        out["day"]["markets"] = 0 if first is None else con.execute(
+            "SELECT COUNT(DISTINCT slug) FROM mm_us_trades WHERE rowid >= ?", (first,)).fetchone()[0]
         med = lambda xs: sorted(xs)[len(xs) // 2] if xs else None
         out["delay_g"] = med([r[0] for r in con.execute("SELECT ts - ex_ts FROM mm_g_trades WHERE ex_ts IS NOT NULL ORDER BY rowid DESC LIMIT 2000")])
         out["delay_us"] = med([r[0] for r in con.execute("SELECT ts - ex_ts FROM mm_us_trades WHERE ex_ts IS NOT NULL ORDER BY rowid DESC LIMIT 2000")])
@@ -1989,7 +2040,7 @@ def mm_view(path: str | None) -> None:
     if path is None:
         st.info("No maker-test log here. The server writes `/var/lib/tradingbot/mm.db` (set `DASHBOARD_MM_DB`).")
         return
-    d = load_mm(path, db_mtime(path))
+    d = load_mm(path, time_bucket(60))
     stat = d["status"]
     if stat is None:
         st.info("The maker-test logger hasn't written to this database yet.")
@@ -2190,7 +2241,7 @@ def overview(orders: pd.DataFrame, beat: dict | None, last_quote: float | None, 
                          f"{pmus_pre_paper.MAX_DAYS:.0f}." if v["verdict"] == "collecting" else f"Decided at the look at {v['look']} matches."))
         elif note == "mm":
             mp = mm_db()
-            md = load_mm(mp, db_mtime(mp)) if mp else None
+            md = load_mm(mp, time_bucket(60)) if mp else None
             if md is None or md["status"] is None:
                 state, note = "Not started", "No maker-test log here (`mm.db`)."
             else:
@@ -2201,7 +2252,7 @@ def overview(orders: pd.DataFrame, beat: dict | None, last_quote: float | None, 
                            f"{mm_sim.LOOK_DAYS[-1]}." if v["verdict"] == "collecting" else f"Decided on day {v['look']}."))
         elif note == "mmk2":
             kp = mmk_db()
-            kd = load_mmk(kp, db_mtime(kp)) if kp else None
+            kd = load_mmk(kp, time_bucket(60)) if kp else None
             if kd is None or kd["status"] is None:
                 state, note = "Not started", "No Kalshi-anchored maker log here (`mmk.db`)."
             else:
@@ -2212,7 +2263,7 @@ def overview(orders: pd.DataFrame, beat: dict | None, last_quote: float | None, 
                            if v["verdict"] == "collecting" else f"Decided on day {v['look']}."))
         elif note == "mmk":
             kp = mmk_db()
-            kd = load_mmk(kp, db_mtime(kp)) if kp else None
+            kd = load_mmk(kp, time_bucket(60)) if kp else None
             if kd is None or kd["status"] is None:
                 state, note = "Not started", "No Kalshi-anchored maker log here (`mmk.db`)."
             else:

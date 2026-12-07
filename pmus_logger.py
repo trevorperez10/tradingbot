@@ -155,7 +155,8 @@ class PmusDB:
 
     def pre_start(self) -> float | None:
         """Day 0 of the pre-match paper rule: the first pre-match row."""
-        r = self.conn.execute("SELECT MIN(ts) FROM pmus_pre_quotes").fetchone()
+        # Rows are appended in time order, so the first row by rowid is the earliest (MIN(ts) scanned the table: 10s).
+        r = self.conn.execute("SELECT ts FROM pmus_pre_quotes ORDER BY rowid LIMIT 1").fetchone()
         return r[0] if r else None
 
     def score_pre(self, now: float, limit: int = 20) -> int:
