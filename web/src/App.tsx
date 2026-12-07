@@ -24,7 +24,7 @@ export default function App() {
   const { data: o, error, loading } = useOverview(range);
   return (
     <div className="flex h-full">
-      <Sidebar health={o?.health} />
+      <Sidebar health={o?.health} apiError={!!error} />
       <main className="flex-1 overflow-y-auto">
         <header className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-line bg-bg/95 px-6 py-3 backdrop-blur">
           <div>

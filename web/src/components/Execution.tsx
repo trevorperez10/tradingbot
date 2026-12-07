@@ -15,11 +15,14 @@ export default function Execution({ o }: { o: Overview }) {
     <Panel title={<>Execution quality <Badge ev={e.evidence} small /></>}
       right={keys.length > 1 && <Tabs value={k} onChange={setK} options={keys.map((x) => ({ key: x, label: o.execution[x].evidence === "real" ? "Real" : "Shadow" }))} />}>
       <div className="grid grid-cols-4 gap-2 px-4 text-[11px]">
-        {[["Fill rate", pct(e.fill_rate)], ["Size filled", pct(e.fill_fraction)], ["Latency p50/p90", e.latency_ms_median == null ? "—" : `${num(e.latency_ms_median)}/${num(e.latency_ms_p90)}ms`], ["Slippage", cents(e.avg_slippage_c)]].map(([l, v]) => (
+        {[["Orders with a fill", pct(e.fill_rate)], ["Contracts filled", pct(e.fill_fraction)], ["Latency p50/p90", e.latency_ms_median == null ? "—" : `${num(e.latency_ms_median)}/${num(e.latency_ms_p90)}ms`], ["Slippage", cents(e.avg_slippage_c)]].map(([l, v]) => (
           <div key={l}><div className="label">{l}</div><div className="num mt-0.5 whitespace-nowrap text-[14px] text-ink">{v}</div></div>
         ))}
       </div>
-      <div className="px-4 pt-1 text-[11px] text-muted">{num(e.filled)} of {num(e.orders)} IOC orders filled · {e.errors} errors</div>
+      <div className="px-4 pt-1 text-[11px] text-muted">
+        {num(e.filled)} of {num(e.orders)} orders sent got a fill ({Object.entries(e.by_status).map(([s, n]) => `${n} ${s}`).join(", ")}) ·
+        contracts filled ÷ asked over orders with a known outcome
+      </div>
       {e.daily.length > 1 ? (
         <Chart height={130} option={{
           grid: { left: 36, right: 12, top: 10, bottom: 20 }, tooltip: { ...TOOLTIP, trigger: "axis", valueFormatter: (v: number) => `${v.toFixed(0)}%` },
@@ -27,7 +30,7 @@ export default function Execution({ o }: { o: Overview }) {
           yAxis: { type: "value", min: 0, max: 100, ...AXIS, axisLabel: { ...AXIS.axisLabel, formatter: "{value}%" } },
           series: [
             { name: "Orders with a fill", type: "line", data: e.daily.map((d) => d.fill_rate * 100), showSymbol: false, lineStyle: { color: c, width: 2 }, itemStyle: { color: c } },
-            { name: "Share of size filled", type: "line", data: e.daily.map((d) => d.fill_frac * 100), showSymbol: false, lineStyle: { color: c, width: 1, type: "dashed" }, itemStyle: { color: c } },
+            { name: "Contracts filled", type: "line", data: e.daily.map((d) => (d.fill_frac == null ? null : d.fill_frac * 100)), showSymbol: false, lineStyle: { color: c, width: 1, type: "dashed" }, itemStyle: { color: c } },
           ],
         }} />
       ) : <Empty>Not enough days for a chart.</Empty>}

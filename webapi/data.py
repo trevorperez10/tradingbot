@@ -33,7 +33,7 @@ import pmus_trader
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE = ("real", "shadow", "paper", "simulated_fill", "price_log", "historical_backtest")
-LEDGER_COLS = ["cid", "ts", "settled_ts", "cost", "pnl", "contracts", "payout", "fair", "edge", "slip_c", "title", "game"]
+LEDGER_COLS = ["cid", "pos", "ts", "settled_ts", "cost", "fee", "pnl", "contracts", "payout", "fair", "edge", "slip_c", "title", "game"]
 RANGES = {"today": None, "7d": 7, "30d": 30, "90d": 90, "all": None}
 STALE_S = 120.0
 
@@ -43,7 +43,8 @@ class Paths:
     pmus: str | None
     mm: str | None
     mmk: str | None
-    kalshi_ledger: str | None
+    kalshi_ledger: str | None                # kalshi_attribution.py's attribution_positions.csv
+    pmus_cash: str | None = None             # pmus_tax_ledger.py's cash-YEAR.csv (fee rebates received)
 
     @classmethod
     def from_env(cls) -> "Paths":
@@ -55,7 +56,9 @@ class Paths:
         return cls(pick("TB_PMUS_DB", "/var/lib/tradingbot/pmus.db", str(ROOT / "pmus.db")),
                    pick("TB_MM_DB", "/var/lib/tradingbot/mm.db", str(ROOT / "mm.db")),
                    pick("TB_MMK_DB", "/var/lib/tradingbot/mmk.db", str(ROOT / "mmk.db")),
-                   pick("TB_KALSHI_LEDGER", "/var/lib/tradingbot/tax/ledger-2026.csv", str(ROOT / "tax" / "ledger-2026.csv")))
+                   pick("TB_KALSHI_ATTRIBUTION", "/var/lib/tradingbot/tax-attribution/attribution_positions.csv",
+                        str(ROOT / "tax" / "attribution" / "attribution_positions.csv")),
+                   pick("TB_PMUS_CASH", "/var/lib/tradingbot/tax-pmus/cash-2026.csv", str(ROOT / "tax" / "polymarket-us" / "cash-2026.csv")))
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -93,12 +96,18 @@ def clean(x):
 # Books -> ledgers
 # --------------------------------------------------------------------------------------------------------------------
 
+def pos_key(cid: pd.Series, side: pd.Series) -> pd.Series:
+    """Position = match + team. A missing team stays its own key ("?"), never dropped from a groupby."""
+    return cid.astype(str) + ":" + side.map(lambda v: "?" if pd.isna(v) else str(int(v)))
+
+
 def orders_ledger(o: pd.DataFrame, mode: str) -> pd.DataFrame:
     f = o[(o["mode"] == mode) & (o["status"] == "filled")].copy()
     if f.empty:
         return pd.DataFrame(columns=LEDGER_COLS)
     f["contracts"] = f["fill_qty"]
-    f["slip_c"] = (f["fill_px"] - f["ask"]) * 100
+    f["pos"] = pos_key(f["cid"], f["us_side"])
+    f["slip_c"] = (f["fill_px"] - f["ask"]) * 100           # cents a contract above the ask seen at the signal (both for the team bought)
     f["pnl"] = np.where(f["settled_ts"].notna(), f["pnl"], np.nan)
     return f.reindex(columns=LEDGER_COLS)
 
@@ -108,6 +117,7 @@ def paper_ledger(p: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=LEDGER_COLS)
     p = p.copy()
     settled = p["status"] == "settled"
+    p["pos"] = pos_key(p["cid"], p["side"])          # the paper accounts buy both teams of a match
     p["settled_ts"] = np.where(settled, p["result_ts"], np.nan)
     p["pnl"] = np.where(settled, p["pnl"], np.nan)
     p["fair"] = np.nan
@@ -116,30 +126,49 @@ def paper_ledger(p: pd.DataFrame) -> pd.DataFrame:
     return p.reindex(columns=LEDGER_COLS)
 
 
-def kalshi_ledger(path: str | None) -> pd.DataFrame:
-    """The retired Kalshi lag bot's real positions (tax_ledger.py's CSV, source = bot)."""
+def kalshi_attribution(path: str | None) -> tuple[pd.DataFrame, dict | None]:
+    """The retired Kalshi lag bot's real positions: kalshi_attribution.py's positions whose every fill matched one of the
+    bot's own order ids (class "bot"). Mixed and unknown positions are never counted as the bot's; their counts are
+    returned so the page can say what was left out."""
     if not path:
-        return pd.DataFrame(columns=LEDGER_COLS)
-    k = pd.read_csv(path)
-    k = k[k["source"] == "bot"].copy()
+        return pd.DataFrame(columns=LEDGER_COLS), None
+    a = pd.read_csv(path)
+    counts = {"positions": a["class"].value_counts().to_dict(), "file": os.path.basename(path)}
+    k = a[a["class"] == "bot"].copy()
     if k.empty:
-        return pd.DataFrame(columns=LEDGER_COLS)
+        return pd.DataFrame(columns=LEDGER_COLS), counts
     ts = lambda c: pd.to_datetime(k[c], utc=True, format="ISO8601", errors="coerce").map(lambda t: t.timestamp() if pd.notna(t) else np.nan)
     k["ts"], k["settled_ts"] = ts("opened_utc"), ts("closed_utc")
-    k["cid"], k["cost"], k["pnl"] = k["event_ticker"], k["cost_basis"], k["gain_loss"]
+    k["cid"], k["pos"], k["cost"], k["pnl"] = k["event_ticker"], k["ticker"], k["cost_basis"], k["gain_loss"]
     k["pnl"] = np.where(k["settled_ts"].notna(), k["pnl"], np.nan)
     k["title"], k["game"] = k["event_ticker"], k["ticker"].str.extract(r"^KX([A-Z0-9]+?)GAME", expand=False).str.lower()
     for c in ("fair", "edge", "slip_c"):
         k[c] = np.nan
-    return k.reindex(columns=LEDGER_COLS)
+    return k.reindex(columns=LEDGER_COLS), counts
+
+
+def rebates(path: str | None) -> dict | None:
+    """Polymarket US taker-fee rebates actually received (pmus_tax_ledger.py's cash CSV). Shown beside the real-money book,
+    never added into its P&L: rebates are account-wide and arrive weekly."""
+    if not path:
+        return None
+    c = pd.read_csv(path)
+    r = c[c["type"].astype(str).str.contains("rebate", case=False)]
+    return {"total": float(r["amount"].sum()), "count": len(r), "last": None if r.empty else str(r["date_utc"].max()),
+            "file": os.path.basename(path)}
 
 
 BOOKS = {
-    "pmus_real": {"label": "Polymarket US · real money (stage 2)", "evidence": "real", "registry": "pmus_trader_real"},
-    "pmus_shadow": {"label": "Polymarket US · shadow", "evidence": "shadow", "registry": "pmus_trader_shadow"},
-    "pmus_paper_hold": {"label": "Polymarket US in-play · paper", "evidence": "paper", "registry": "pmus_paper_hold"},
-    "pmus_prematch_paper": {"label": "Polymarket US pre-match · paper", "evidence": "paper", "registry": "pmus_prematch_paper"},
-    "kalshi_lag_real": {"label": "Kalshi esports lag · real money (retired)", "evidence": "real", "registry": "kalshi_lag_real"},
+    "pmus_real": {"label": "Polymarket US · real money (stage 2)", "evidence": "real", "registry": "pmus_trader_real",
+                  "fee_basis": "commission actually charged; the weekly 70% rebate is not counted"},
+    "pmus_shadow": {"label": "Polymarket US · shadow", "evidence": "shadow", "registry": "pmus_trader_shadow",
+                    "fee_basis": "full API taker fee (0.0695), as real orders are charged"},
+    "pmus_paper_hold": {"label": "Polymarket US in-play · paper", "evidence": "paper", "registry": "pmus_paper_hold",
+                        "fee_basis": "rebated fee (the frozen rule's); not comparable to real money without the rebate"},
+    "pmus_prematch_paper": {"label": "Polymarket US pre-match · paper", "evidence": "paper", "registry": "pmus_prematch_paper",
+                            "fee_basis": "rebated fee before 2027-01-01, full after (the frozen rule's)"},
+    "kalshi_lag_real": {"label": "Kalshi esports lag · real money (retired)", "evidence": "real", "registry": "kalshi_lag_real",
+                        "fee_basis": "Kalshi fees from its own fill records"},
 }
 
 
@@ -181,19 +210,26 @@ def outcome(payout: float, contracts: float) -> str:
 def book_metrics(led: pd.DataFrame, start: float, end: float) -> dict:
     """Settled results in [start, end) by settlement time, entry quality of positions opened in it, and what is open now."""
     s = led[led["settled_ts"].notna() & (led["settled_ts"] >= start) & (led["settled_ts"] < end)]
-    by = s.groupby("cid").agg(pnl=("pnl", "sum"), cost=("cost", "sum"), payout=("payout", "sum"), contracts=("contracts", "sum"))
+    by = s.groupby("cid").agg(pnl=("pnl", "sum"), cost=("cost", "sum"))          # one row per match: ROI and its clustered error
     roi, se = clustered_roi(by["pnl"], by["cost"]) if len(by) else (math.nan, math.nan)
-    res = [outcome(p, c) for p, c in zip(by["payout"], by["contracts"])]
+    # Wins and losses per position (match + team): a match where both teams were bought is one win and one loss, not a "void".
+    pos = s.groupby("pos").agg(payout=("payout", "sum"), contracts=("contracts", "sum"))
+    res = [outcome(p, c) for p, c in zip(pos["payout"], pos["contracts"])]
     wins, losses = res.count("won"), res.count("lost")
-    fair = s.dropna(subset=["fair"])
-    exp_win = float((fair["fair"] * fair["contracts"]).sum() / fair["contracts"].sum()) if len(fair) and fair["contracts"].sum() > 0 else math.nan
+    # Priced chance, same unit as the win rate: each decided position's contract-weighted fair, averaged over positions.
+    fp = s.dropna(subset=["fair"]).assign(fc=lambda x: x["fair"] * x["contracts"]).groupby("pos")[["fc", "contracts"]].sum()
+    fp = fp[fp["contracts"] > 0]
+    decided = [p for p, r in zip(pos.index, res) if r in ("won", "lost")]
+    fp = fp.loc[fp.index.intersection(decided)]
+    exp_win = float((fp["fc"] / fp["contracts"]).mean()) if len(fp) == len(decided) and len(fp) else math.nan
     entered = led[(led["ts"] >= start) & (led["ts"] < end)]
     e = entered.dropna(subset=["edge"])
     sl = entered.dropna(subset=["slip_c"])
     open_ = led[led["settled_ts"].isna()]
     return {
         "pnl": float(s["pnl"].sum()), "cost": float(by["cost"].sum()), "roi": roi, "roi_se": se, "matches": len(by), "trades": len(s),
-        "wins": wins, "losses": losses, "voids": res.count("void"),
+        "positions": len(pos), "wins": wins, "losses": losses, "voids": res.count("void"),
+        "fees": float(s["fee"].sum()) if "fee" in s and s["fee"].notna().any() else math.nan,
         "win_rate": wins / (wins + losses) if wins + losses else math.nan,
         "expected_win_rate": exp_win,
         "avg_edge": float((e["edge"] * e["cost"]).sum() / e["cost"].sum()) if len(e) and e["cost"].sum() > 0 else math.nan,
@@ -209,7 +245,7 @@ def daily_series(led: pd.DataFrame, start: float, end: float) -> list[dict]:
     if s.empty:
         return []
     s["day"] = pd.to_datetime(s["settled_ts"], unit="s", utc=True).dt.strftime("%Y-%m-%d")
-    m = s.groupby(["day", "cid"]).agg(payout=("payout", "sum"), contracts=("contracts", "sum")).reset_index()
+    m = s.groupby(["day", "pos"]).agg(payout=("payout", "sum"), contracts=("contracts", "sum")).reset_index()
     m["res"] = [outcome(p, c) for p, c in zip(m["payout"], m["contracts"])]
     wl = m.assign(won=m["res"] == "won", lost=m["res"] == "lost").groupby("day")[["won", "lost"]].sum()
     d = s.groupby("day").agg(pnl=("pnl", "sum"), cost=("cost", "sum"), matches=("cid", "nunique")).join(wl).reset_index()
@@ -249,6 +285,9 @@ def load(paths: Paths, now: float | None = None) -> dict:
             out["pre_signals"] = read(con, "SELECT edge, filled FROM pmus_pre_signals") if has_table(con, "pmus_pre_signals") else pd.DataFrame()
             r = con.execute("SELECT ts FROM pmus_pre_quotes ORDER BY rowid LIMIT 1").fetchone() if has_table(con, "pmus_pre_quotes") else None
             out["pre_start"] = r[0] if r else None
+            # Last row written to the logger's main table: the data itself, not just the heartbeat (rowid order, one index lookup).
+            r = con.execute("SELECT ts FROM pmus_quotes ORDER BY rowid DESC LIMIT 1").fetchone() if has_table(con, "pmus_quotes") else None
+            out["pmus_last_quote"] = r[0] if r else None
             st = read(con, "SELECT * FROM pmus_status") if has_table(con, "pmus_status") else pd.DataFrame()
             out["pmus_status"] = st.iloc[0].to_dict() if len(st) else None
             out["quotes"] = pd.DataFrame() if not has_table(con, "pmus_quotes") else read(con, "SELECT q.*, m.title, m.name0, m.name1, m.game, m.side0 FROM pmus_quotes q JOIN pmus_matches m USING (cid) "
@@ -262,10 +301,14 @@ def load(paths: Paths, now: float | None = None) -> dict:
         try:
             st = read(con, "SELECT * FROM mm_status") if has_table(con, "mm_status") else pd.DataFrame()
             out[f"{key}_status"] = st.iloc[0].to_dict() if len(st) else None
+            if has_table(con, "mm_conn"):     # latest up/down per feed (the maker sims only quote while both are up)
+                c = read(con, "SELECT feed, up, ts, note FROM mm_conn WHERE rowid IN (SELECT MAX(rowid) FROM mm_conn GROUP BY feed)")
+                out[f"{key}_conn"] = c.to_dict("records")
             out[f"{key}_scored"] = con.execute(f"SELECT COUNT(*) FROM {scored}").fetchone()[0] if has_table(con, scored) else None
         finally:
             con.close()
-    out["kalshi"] = kalshi_ledger(paths.kalshi_ledger)
+    out["kalshi"], out["kalshi_attr"] = kalshi_attribution(paths.kalshi_ledger)
+    out["rebates"] = rebates(paths.pmus_cash)
     out["registry"] = {e.id: e for e in experiments.load()}
     return out
 
@@ -312,8 +355,11 @@ def kpis(led: dict, start: float, end: float) -> dict:
         if key not in led:
             continue
         m = book_metrics(led[key], start, end)
-        prior = book_metrics(led[key], start - span, start) if start > 0 else None
+        # The same stretch of UTC days shifted back by whole days ("Today" vs yesterday up to the same time of day).
+        shift = math.ceil(span / 86400) * 86400
+        prior = book_metrics(led[key], start - shift, end - shift) if start > 0 else None
         m["prior_pnl"] = prior["pnl"] if prior and prior["matches"] else None
+        m["prior_window"] = [start - shift, end - shift] if start > 0 else None
         m["spark"] = [r["cum_pnl"] for r in daily_series(led[key], start, end)]
         out[key] = {**BOOKS[key], "key": key, **m}
     return out
@@ -346,7 +392,9 @@ def strategies(d: dict, led: dict, start: float, end: float) -> list[dict]:
         elif rid == "pmus_maker_kalshi_anchor" and d.get("mmk_scored") is not None:
             row["progress"] = f"{d['mmk_scored']} settled US markets scored"
         elif rid == "kalshi_lag_real":
-            row["progress"] = "no bot-tagged positions in the tax ledger" if d["paths"].kalshi_ledger else "tax ledger not found"
+            row["progress"] = ("no positions attributed to the bot" if d["paths"].kalshi_ledger else "attribution file not found")
+        if rid == "kalshi_lag_real" and d.get("kalshi_attr"):
+            row["attribution"] = d["kalshi_attr"]
         rows.append(row)
     return rows
 
@@ -366,19 +414,27 @@ def execution(d: dict, start: float, end: float) -> dict:
         g = o[(o["mode"] == mode) & (o["ts"] >= start) & (o["ts"] < end)]
         if mode == "live":
             g = g[g["ts"] >= pmus_trader.PmusLimits().stage_start]
-        sent = g[g["status"] != "blocked"]
-        att = sent[sent["status"].isin(["filled", "unfilled"])]
+        sent = g[g["status"] != "blocked"]            # every order that went out (or was meant to): the trader's own denominator
+        att = sent
         f = sent[sent["status"] == "filled"]
-        frac = (att["fill_qty"].fillna(0) / att["qty"]).where(att["qty"] > 0)
+        known = sent[sent["status"].isin(["filled", "unfilled"])]                  # outcome known: fill size can be measured
+        frac = (known["fill_qty"].fillna(0) / known["qty"]).where(known["qty"] > 0)
         lat = f["latency_ms"].dropna() if mode == "live" else pd.Series(dtype=float)
         day = pd.to_datetime(att["ts"], unit="s", utc=True).dt.strftime("%Y-%m-%d")
-        daily = (att.assign(day=day, filled=(att["status"] == "filled").astype(float), frac=frac.fillna(0))
-                 .groupby("day").agg(fill_rate=("filled", "mean"), fill_frac=("frac", "mean"), orders=("filled", "size")).reset_index())
+        kday = pd.to_datetime(known["ts"], unit="s", utc=True).dt.strftime("%Y-%m-%d")
+        ff = known.assign(day=kday, fq=known["fill_qty"].fillna(0)).groupby("day")[["fq", "qty"]].sum()
+        daily = (att.assign(day=day, filled=(att["status"] == "filled").astype(float))
+                 .groupby("day").agg(fill_rate=("filled", "mean"), orders=("filled", "size"))
+                 .join((ff["fq"] / ff["qty"].where(ff["qty"] > 0)).rename("fill_frac")).reset_index())
         slip = f.dropna(subset=["fill_px", "ask"])
         out[key] = {
             **{k: BOOKS[key][k] for k in ("label", "evidence")},
+            # fill rate: orders with any fill / orders sent (error and pending included, as pmus_trader.roi_by_match counts them).
+            # fill fraction: contracts filled / contracts asked for, over orders whose outcome is known (contract-weighted).
             "orders": len(att), "filled": len(f), "fill_rate": len(f) / len(att) if len(att) else math.nan,
-            "fill_fraction": float(frac.mean()) if len(frac.dropna()) else math.nan,
+            "fill_fraction": float(known["fill_qty"].fillna(0).sum() / known["qty"].sum()) if known["qty"].sum() > 0 else math.nan,
+            "fill_fraction_order_mean": float(frac.mean()) if len(frac.dropna()) else math.nan,
+            "by_status": sent["status"].value_counts().to_dict(),
             "latency_ms_median": float(lat.median()) if len(lat) else math.nan,
             "latency_ms_p90": float(lat.quantile(0.9)) if len(lat) else math.nan,
             "avg_slippage_c": float(((slip["fill_px"] - slip["ask"]) * 100 * slip["fill_qty"]).sum() / slip["fill_qty"].sum()) if slip["fill_qty"].sum() > 0 else math.nan,
@@ -475,46 +531,155 @@ def risk(d: dict, led: dict) -> dict | None:
     today = float(s.loc[s["settled_ts"] >= day0, "pnl"].sum())
     stage = float(s.loc[s["ts"] >= lim.stage_start, "pnl"].sum())
     open_cost = float(live.loc[live["settled_ts"].isna(), "cost"].sum())
+    # Orders of unknown outcome (error / pending) sent in the last 24h count at full size, as PmusOrders.open_cost does.
+    u = o[(o["mode"] == "live") & o["status"].isin(["error", "pending"]) & (o["ts"] > now - 86400) & (o["ts"] >= lim.stage_start)]
+    unknown_cost = float(sum((q or 0) * ((lc or 0) + pmus_trader.fee(lc or 0)) for q, lc in zip(u["qty"], u["limit_cost"])))
     sent_today = int(((o["mode"] == "live") & (o["ts"] >= day0) & (o["status"] != "blocked")).sum())
     dd, peak = max_drawdown(live[live["ts"] >= lim.stage_start], lim.stage_start)
     last = o.loc[(o["mode"] == "live") & (o["status"] != "blocked"), "ts"].max()
     return {
         "evidence": "real", "stage_start": lim.stage_start,
         "daily_pnl": today, "daily_limit": lim.max_daily_loss, "daily_room": lim.max_daily_loss + today,
-        "stage_pnl": stage, "total_limit": lim.max_total_loss, "total_room": lim.max_total_loss + stage - open_cost,
-        "open_cost": open_cost, "open_limit": lim.max_open_usd, "orders_today": sent_today, "orders_limit": lim.max_orders_per_day,
+        "stage_pnl": stage, "total_limit": lim.max_total_loss, "total_room": lim.max_total_loss + stage - open_cost - unknown_cost,
+        "open_cost": open_cost, "unknown_cost": unknown_cost, "unknown_orders": len(u), "open_limit": lim.max_open_usd, "orders_today": sent_today, "orders_limit": lim.max_orders_per_day,
         "order_usd": lim.order_usd, "match_usd": lim.max_match_usd, "sizing": lim.sizing, "first_frac": lim.first_frac,
         "drawdown": dd, "peak": peak, "stop_file": os.path.exists(lim.stop_file), "rebate_until": lim.rebate_until,
         "last_order_ts": None if pd.isna(last) else float(last),
     }
 
 
-SERVICES = ("pmus-logger", "mm-logger", "mmk-logger")
+SERVICES = ("pmus-logger", "mm-logger", "mmk-logger", "lagtrader-dashboard", "tradingbot-web")
+# Timer-driven jobs: (unit, label, longest healthy gap between runs in seconds)
+JOBS = (("mm-sim", "Maker sim scoring (hourly)", 2 * 3600), ("mmk-sim", "Kalshi-anchored maker scoring (hourly)", 2 * 3600),
+        ("pmus-tax-ledger", "Polymarket US tax ledger (daily)", 26 * 3600))
+REAL_MONEY_ENV = "/etc/tradingbot/pmus.env"
+SYSTEMD_PROPS = "ActiveState,SubState,Result,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,ActiveEnterTimestamp"
 
 
-def services() -> dict[str, str] | None:
+def systemd(units: list[str]) -> dict[str, dict] | None:
+    """`systemctl show` for each unit, or None where systemd can't be asked (laptop, container). Read-only."""
     try:
-        r = subprocess.run(["systemctl", "is-active", *SERVICES], capture_output=True, text=True, timeout=3)
+        r = subprocess.run(["systemctl", "show", "-p", SYSTEMD_PROPS, *[u + ".service" for u in units]],
+                           capture_output=True, text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return None
-    states = r.stdout.split()
-    return dict(zip(SERVICES, states)) if len(states) == len(SERVICES) else None
+    blocks = [b for b in r.stdout.strip().split("\n\n")]
+    if r.returncode != 0 or len(blocks) != len(units):
+        return None
+    out = {}
+    for u, b in zip(units, blocks):
+        kv = dict(line.split("=", 1) for line in b.splitlines() if "=" in line)
+        out[u] = kv
+    return out
 
 
-def health(d: dict) -> dict:
-    feeds = []
+def systemd_ts(v: str | None) -> float | None:
+    """'Mon 2026-12-07 06:40:01 UTC' -> epoch seconds; '' or 'n/a' -> None."""
+    if not v or v in ("n/a", "0"):
+        return None
+    t = pd.to_datetime(" ".join(v.split()[1:3]) if len(v.split()) >= 3 else v, utc=True, errors="coerce")
+    return None if pd.isna(t) else float(t.timestamp())
+
+
+def component(group: str, name: str, status: str, last_ts: float | None, now: float, detail: str | None = None,
+              errors: int | None = None, last_error: str | None = None, required: bool = True) -> dict:
+    """One health row. status: ok | stale | down | idle | info | unknown. `unknown` means the dashboard couldn't find out,
+    which never counts as healthy; `None` numbers mean unavailable, never 0."""
+    return {"group": group, "name": name, "status": status, "last_ts": last_ts, "age_s": None if last_ts is None else now - last_ts,
+            "detail": detail, "errors": errors, "last_error": last_error, "required": required}
+
+
+def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) -> dict:
+    """Trading-system health, separate from the API's own (`/api/health` only says this process answers).
+    Overall: "healthy" only if every required component is ok (or idle); any stale / down -> "degraded"; otherwise, if
+    any required component is unknown -> "unknown"."""
+    now = d["now"]
+    comps = []
+    # Feeds: each logger's heartbeat row, its error count since its own start, and its note (the last message it wrote).
     for key, name, detail in (("pmus_status", "Polymarket US logger + trader", lambda s: f"{int(s['linked'])} linked, {int(s['live'])} live"),
                               ("mm_status", "Maker log (global anchor)", lambda s: f"{int(s['links'])} matches"),
                               ("mmk_status", "Maker log (Kalshi anchor)", lambda s: f"{int(s['links'])} markets")):
+        path = {"pmus_status": d["paths"].pmus, "mm_status": d["paths"].mm, "mmk_status": d["paths"].mmk}[key]
         st = d.get(key)
-        if st is None:
+        if not path:
             continue
-        age = d["now"] - float(st["updated_ts"])
-        feeds.append({"name": name, "age_s": age, "ok": age <= STALE_S, "detail": detail(st), "errors": int(st.get("errors") or 0)})
-    return {"feeds": feeds, "services": services()}
+        if st is None:
+            comps.append(component("feed", name, "unknown", None, now, "no heartbeat row in the database"))
+            continue
+        ts = float(st["updated_ts"])
+        comps.append(component("feed", name, "ok" if now - ts <= STALE_S else "stale", ts, now, detail(st),
+                               errors=None if st.get("errors") is None else int(st["errors"]), last_error=(st.get("note") or None),
+                               ) | {"since_ts": st.get("started_ts")})
+    # Data: the newest row actually written, not just the heartbeat.
+    if d["paths"].pmus:
+        st, q = d.get("pmus_status"), d.get("pmus_last_quote")
+        live = int(st["live"]) if st and st.get("live") is not None else None
+        if q is None:
+            comps.append(component("data", "Polymarket US quotes", "idle" if live == 0 else "unknown", None, now, "no quote rows yet"))
+        else:
+            fresh = now - q <= STALE_S
+            comps.append(component("data", "Polymarket US quotes", "ok" if fresh else ("idle" if live == 0 else "stale"), float(q), now,
+                                   "no live match right now" if live == 0 and not fresh else None))
+    for key, label in (("mm_conn", "Maker log"), ("mmk_conn", "Kalshi-anchored log")):
+        for c in d.get(key) or []:
+            comps.append(component("data", f"{label}: {c['feed']} socket", "ok" if c["up"] else "down", float(c["ts"]), now, c.get("note") or None))
+    # Strategies: last order / trade per book (informational: no orders is normal when there are no gaps).
+    o = d.get("orders", pd.DataFrame())
+    for mode, name in (("live", "Real-money trader: last order sent"), ("shadow", "Shadow trader: last order")):
+        t = o.loc[(o["mode"] == mode) & (o["status"] != "blocked"), "ts"].max() if len(o) else np.nan
+        comps.append(component("strategy", name, "info", None if pd.isna(t) else float(t), now, required=False))
+    for key, name in (("paper", "In-play paper account: last trade"), ("pre_paper", "Pre-match paper account: last trade")):
+        p = d.get(key)
+        t = p["ts"].max() if p is not None and len(p) else np.nan
+        comps.append(component("strategy", name, "info", None if pd.isna(t) else float(t), now, required=False))
+    lim = pmus_trader.PmusLimits()
+    if probe:
+        env = os.path.exists(REAL_MONEY_ENV) if os.path.isdir(os.path.dirname(REAL_MONEY_ENV)) else None
+        stop = os.path.exists(lim.stop_file) if os.path.isdir(os.path.dirname(lim.stop_file)) else None
+    else:
+        env = stop = None
+    comps.append(component("strategy", "Polymarket US real money", "info" if env is not None else "unknown", None, now,
+                           {True: "on (key installed)", False: "off (shadow only)", None: "can't tell from here"}[env], required=False))
+    comps.append(component("strategy", "Stop file", "info" if stop is not None else "unknown", None, now,
+                           {True: "present: real orders halted", False: "absent", None: "can't tell from here"}[stop], required=False))
+    # Services and timers (systemd). Journal lines aren't readable by the dashboard's user, so no last error from there.
+    if probe and units is None:
+        units = systemd(list(SERVICES) + [j[0] for j in JOBS])
+    for u in SERVICES:
+        kv = (units or {}).get(u)
+        if kv is None:
+            comps.append(component("service", u, "unknown", None, now, "systemd not reachable from the dashboard"))
+            continue
+        active = kv.get("ActiveState")
+        comps.append(component("service", u, "ok" if active == "active" else "down", systemd_ts(kv.get("ActiveEnterTimestamp")), now,
+                               f"{active} ({kv.get('SubState')})", last_error=None if kv.get("Result") in (None, "success") else kv.get("Result")))
+    for u, label, gap in JOBS:
+        kv = (units or {}).get(u)
+        if kv is None:
+            comps.append(component("job", label, "unknown", None, now, "systemd not reachable from the dashboard"))
+            continue
+        if kv.get("ActiveState") in ("activating", "active"):      # a oneshot job running now: its exit time is cleared
+            t0 = systemd_ts(kv.get("ExecMainStartTimestamp"))
+            comps.append(component("job", label, "ok" if t0 is not None and now - t0 <= gap else "stale", t0, now, "running now"))
+            continue
+        t = systemd_ts(kv.get("ExecMainExitTimestamp"))
+        ok_run = kv.get("Result") == "success" and kv.get("ExecMainStatus") in ("0", None)
+        status = "down" if not ok_run else ("ok" if t is not None and now - t <= gap else ("unknown" if t is None else "stale"))
+        comps.append(component("job", label, status, t, now, f"last result {kv.get('Result')}, exit {kv.get('ExecMainStatus')}",
+                               last_error=None if ok_run else f"{kv.get('Result')} (exit {kv.get('ExecMainStatus')})"))
+    req = [c for c in comps if c["required"]]
+    if any(c["status"] in ("stale", "down") for c in req):
+        overall = "degraded"
+    elif any(c["status"] == "unknown" for c in req):
+        overall = "unknown"
+    else:
+        overall = "healthy" if req else "unknown"
+    problems = [f"{c['name']}: {c['status']}" for c in req if c["status"] not in ("ok", "idle")]
+    return {"status": overall, "problems": problems, "components": comps, "checked_ts": now,
+            "journal": "not readable by the dashboard's user: last errors come from each logger's own status note"}
 
 
-def overview(paths: Paths, range_key: str = "30d", now: float | None = None) -> dict:
+def overview(paths: Paths, range_key: str = "30d", now: float | None = None, probe: bool = True) -> dict:
     d = load(paths, now)
     start, end, label = window(range_key, d["now"])
     led = ledgers(d)
@@ -532,5 +697,6 @@ def overview(paths: Paths, range_key: str = "30d", now: float | None = None) -> 
         "markets": markets(d),
         "activity": activity(d),
         "risk": risk(d, led),
-        "health": health(d),
+        "health": health(d, probe=probe),
+        "rebates": d.get("rebates"),
     })

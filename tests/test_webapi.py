@@ -1,6 +1,7 @@
 """The web dashboard API: read-only, GET only, every number tagged with its evidence level and never summed across levels."""
 
 import ast
+import numpy as np
 import sqlite3
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import pmus_trader
 from webapi import app as webapp
 from webapi import data
 
-NOW = 1796700000.0                      # 2026-12-07 03:20 UTC
+NOW = 1796700000.0                      # 2026-12-08 03:20 UTC
 DAY = 86400.0
 
 
@@ -135,3 +136,177 @@ def test_api_imports_no_order_code():
         names = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
         mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         assert "executor" not in names | mods, f
+
+
+# ---- Hand-calculated fixtures (each number worked out by hand in the comment) -----------------------------------------
+
+def test_clustered_roi_by_hand():
+    # Two matches: +5 on 5, -5 on 5. r = 0 / 10 = 0. Residuals (pnl - r*cost) = 5, -5; sum of squares 50;
+    # se = sqrt(50 * n/(n-1) = 100) / 10 = 1.0
+    roi, se = data.clustered_roi(pd.Series([5.0, -5.0]), pd.Series([5.0, 5.0]))
+    assert roi == pytest.approx(0.0) and se == pytest.approx(1.0)
+
+
+def test_max_drawdown_by_hand():
+    # Settled P&L in settlement order 3, -5, 4, -6 -> cumulative 3, -2, 2, -4. Peak (floored at 0) 3, 3, 3, 3.
+    # Drawdowns 0, -5, -1, -7 -> max drawdown -7, peak 3.
+    led = pd.DataFrame({"settled_ts": [1.0, 2.0, 3.0, 4.0], "pnl": [3.0, -5.0, 4.0, -6.0]})
+    assert data.max_drawdown(led, 0.0) == (pytest.approx(-7.0), pytest.approx(3.0))
+
+
+def test_both_teams_bought_is_one_win_and_one_loss_not_a_void():
+    # Paper bought both teams of match M: team 0 won (10 contracts paid $10), team 1 lost (10 paid $0).
+    # Summed per match that is payout 10 / contracts 20 = 0.5 a contract -> "void" (the old bug). Per position: 1 W, 1 L.
+    led = pd.DataFrame({"cid": ["M", "M"], "pos": ["M:0", "M:1"], "ts": [0.0, 0.0], "settled_ts": [10.0, 10.0],
+                        "cost": [6.0, 4.5], "fee": [0.1, 0.1], "pnl": [4.0, -4.5], "contracts": [10, 10], "payout": [10.0, 0.0],
+                        "fair": [np.nan, np.nan], "edge": [np.nan, np.nan], "slip_c": [np.nan, np.nan]})
+    m = data.book_metrics(led, 0.0, 100.0)
+    assert (m["wins"], m["losses"], m["voids"], m["matches"], m["positions"]) == (1, 1, 0, 1, 2)
+    assert m["win_rate"] == pytest.approx(0.5) and m["roi"] == pytest.approx(-0.5 / 10.5)
+    assert m["fees"] == pytest.approx(0.2)
+
+
+def test_expected_win_rate_is_per_position():
+    # Position X: 90 contracts at fair 0.9; position Y: 10 contracts at fair 0.3. Per position mean = (0.9 + 0.3) / 2 = 0.6
+    # (contract-weighted over rows would give 0.84, a different unit from the per-position win rate).
+    led = pd.DataFrame({"cid": ["X", "Y"], "pos": ["X:0", "Y:0"], "ts": [0.0, 0.0], "settled_ts": [1.0, 1.0], "cost": [80.0, 3.0],
+                        "fee": [0, 0], "pnl": [10.0, -3.0], "contracts": [90, 10], "payout": [90.0, 0.0], "fair": [0.9, 0.3],
+                        "edge": [0.0, 0.0], "slip_c": [0.0, 0.0]})
+    assert data.book_metrics(led, 0.0, 10.0)["expected_win_rate"] == pytest.approx(0.6)
+
+
+def test_fill_rate_and_contract_weighted_fill_fraction_by_hand(tmp_path):
+    # Live orders: 10 of 10 filled, 1 of 2 filled, 0 of 8 (unfilled), one error (outcome unknown), one blocked signal.
+    # Fill rate = orders with a fill / orders sent = 2 / 4 = 0.5 (error counts as sent, blocked doesn't).
+    # Fill fraction = contracts filled / asked over known outcomes = (10 + 1 + 0) / (10 + 2 + 8) = 11 / 20 = 0.55
+    # (the old per-order mean would be (1 + 0.5 + 0) / 3 = 0.5).
+    db = tmp_path / "p.db"
+    p = pmus_logger.PmusDB(str(db))
+    p.conn.executescript(pmus_trader.SCHEMA)
+    rows = [order("live", "A", NOW - 900, qty=10, fill_qty=10), order("live", "A", NOW - 800, qty=2, fill_qty=1, cost=0.5),
+            order("live", "B", NOW - 700, status="unfilled", qty=8, fill_qty=0, fill_px=None, cost=None),
+            order("live", "B", NOW - 600, status="error", qty=4, fill_qty=None, fill_px=None, cost=None),
+            order("live", "B", NOW - 500, status="blocked", qty=4, fill_qty=None, fill_px=None, cost=None, block_reason="cooldown")]
+    with p.conn:
+        for r in rows:
+            p.conn.execute(f"INSERT INTO pmus_orders ({', '.join(r)}) VALUES ({', '.join('?' * len(r))})", tuple(r.values()))
+    p.close()
+    o = data.overview(data.Paths(pmus=str(db), mm=None, mmk=None, kalshi_ledger=None), "today", now=NOW, probe=False)
+    ex = o["execution"]["pmus_real"]
+    assert ex["orders"] == 4 and ex["filled"] == 2 and ex["fill_rate"] == pytest.approx(0.5)
+    assert ex["fill_fraction"] == pytest.approx(0.55) and ex["fill_fraction_order_mean"] == pytest.approx(0.5)
+    assert ex["by_status"] == {"filled": 2, "unfilled": 1, "error": 1}
+    # The error order counts against the total-loss room at full size for 24h, as the trader counts it:
+    # 4 contracts at limit 0.51 + fee(0.51) each.
+    unk = 4 * (0.51 + pmus_trader.fee(0.51))
+    assert o["risk"]["unknown_orders"] == 1 and o["risk"]["unknown_cost"] == pytest.approx(unk)
+    assert o["risk"]["total_room"] == pytest.approx(pmus_trader.PmusLimits().max_total_loss - o["risk"]["open_cost"] - unk)
+
+
+def test_utc_day_boundary():
+    # A position settled one second before UTC midnight belongs to the previous day; one at midnight to the new day.
+    midnight = pd.Timestamp("2026-12-07", tz="UTC").timestamp()
+    led = pd.DataFrame({"cid": ["P", "Q"], "pos": ["P:0", "Q:0"], "ts": [midnight - 3600] * 2, "settled_ts": [midnight - 1, midnight],
+                        "cost": [5.0, 5.0], "fee": [0, 0], "pnl": [2.0, -1.0], "contracts": [10, 10], "payout": [7.0, 4.0],
+                        "fair": [np.nan] * 2, "edge": [np.nan] * 2, "slip_c": [np.nan] * 2})
+    start, end, _ = data.window("today", midnight + 60)
+    assert start == midnight
+    assert data.book_metrics(led, start, end)["pnl"] == pytest.approx(-1.0)
+    assert [p["day"] for p in data.daily_series(led, 0, end)] == ["2026-12-06", "2026-12-07"]
+
+
+def test_today_prior_is_yesterday_up_to_the_same_time(paths):
+    k = data.overview(paths, "today", now=NOW, probe=False)["kpis"]["pmus_real"]
+    day0 = pd.Timestamp(NOW, unit="s", tz="UTC").normalize().timestamp()
+    assert k["prior_window"] == [pytest.approx(day0 - DAY), pytest.approx(NOW - DAY)]
+    # A settled at NOW - DAY: just outside [day0 - DAY, NOW - DAY), so no prior figure (None, never 0)
+    assert k["prior_pnl"] is None
+
+
+# ---- Kalshi attribution and rebates -----------------------------------------------------------------------------------
+
+def test_kalshi_book_counts_only_confirmed_bot_positions(tmp_path):
+    f = tmp_path / "attribution_positions.csv"
+    pd.DataFrame([
+        dict(ticker="KXCS2GAME-26NOV1-A", event_ticker="KXCS2GAME-26NOV1", **{"class": "bot"}, opened_utc="2026-11-20T10:00:00Z",
+             closed_utc="2026-11-20T12:00:00Z", cost_basis=4.0, gain_loss=1.0, contracts=5, payout=5.0),
+        dict(ticker="KXCS2GAME-26NOV2-B", event_ticker="KXCS2GAME-26NOV2", **{"class": "mixed"}, opened_utc="2026-11-20T10:00:00Z",
+             closed_utc="2026-11-20T12:00:00Z", cost_basis=9.0, gain_loss=-9.0, contracts=10, payout=0.0),
+        dict(ticker="KXEPLGAME-X-Y", event_ticker="KXEPLGAME-X", **{"class": "manual"}, opened_utc="2026-11-20T10:00:00Z",
+             closed_utc="2026-11-20T12:00:00Z", cost_basis=9.0, gain_loss=-9.0, contracts=10, payout=0.0),
+    ]).to_csv(f, index=False)
+    led, counts = data.kalshi_attribution(str(f))
+    assert list(led["pos"]) == ["KXCS2GAME-26NOV1-A"] and led["pnl"].sum() == pytest.approx(1.0)
+    assert counts["positions"] == {"bot": 1, "mixed": 1, "manual": 1}
+
+
+def test_rebates_are_reported_not_added(tmp_path, paths):
+    c = tmp_path / "cash.csv"
+    c.write_text("date_utc,type,amount,status,transaction_id\n2026-11-23 19:33:39,deposit,75.0,completed,a\n"
+                 "2026-11-30 01:00:00,taker fee rebate,1.18,completed,b\n")
+    p = data.Paths(pmus=paths.pmus, mm=None, mmk=None, kalshi_ledger=None, pmus_cash=str(c))
+    o = data.overview(p, "30d", now=NOW, probe=False)
+    assert o["rebates"]["total"] == pytest.approx(1.18) and o["rebates"]["count"] == 1
+    assert o["kpis"]["pmus_real"]["pnl"] == pytest.approx(0.0)           # unchanged by the rebate
+
+
+# ---- Health: unknown is never healthy, stale is degraded, API health is separate -------------------------------------
+
+def _health(paths, units, now=NOW):
+    d = data.load(paths, now)
+    return data.health(d, units=units, probe=False)
+
+
+def all_units(state="active", result="success", exit_ts="Tue 2026-12-08 03:00:00 UTC"):
+    svc = {u: {"ActiveState": state, "SubState": "running", "Result": result, "ExecMainStatus": "0",
+               "ExecMainExitTimestamp": "", "ActiveEnterTimestamp": "Sun 2026-12-06 17:16:00 UTC"} for u in data.SERVICES}
+    jobs = {j[0]: {"ActiveState": "inactive", "SubState": "dead", "Result": result, "ExecMainStatus": "0",   # oneshot, finished
+                   "ExecMainExitTimestamp": exit_ts} for j in data.JOBS}
+    return svc | jobs
+
+
+def test_health_unknown_without_systemd_is_not_healthy(paths):
+    h = _health(paths, None)
+    assert h["status"] == "unknown"
+    assert any(c["group"] == "service" and c["status"] == "unknown" for c in h["components"])
+
+
+def test_health_all_ok(paths):
+    h = _health(paths, all_units())
+    assert h["status"] == "healthy", h["problems"]
+    feed = next(c for c in h["components"] if c["group"] == "feed")
+    assert feed["age_s"] == pytest.approx(5.0) and feed["errors"] == 0
+
+
+def test_health_stale_heartbeat_or_failed_job_is_degraded(paths):
+    assert _health(paths, all_units(), now=NOW + 600)["status"] == "degraded"
+    units = all_units()
+    units["mm-sim"]["Result"] = "exit-code"
+    units["mm-sim"]["ExecMainStatus"] = "1"
+    h = _health(paths, units)
+    assert h["status"] == "degraded" and any("Maker sim" in p for p in h["problems"])
+    units = all_units()
+    units["mmk-logger"]["ActiveState"] = "failed"
+    assert _health(paths, units)["status"] == "degraded"
+
+
+def test_missing_values_are_none_not_zero(paths):
+    h = _health(paths, all_units())
+    shadow = next(c for c in h["components"] if c["name"].startswith("Shadow"))
+    assert shadow["last_ts"] is not None
+    paper = next(c for c in h["components"] if c["name"].startswith("In-play paper"))
+    assert paper["last_ts"] is None and paper["age_s"] is None            # no paper rows: unavailable, not "0s ago"
+
+
+def test_api_health_does_not_claim_system_health(paths, monkeypatch):
+    c = TestClient(webapp.app)
+    body = c.get("/api/health").json()
+    assert body["api"] == "ok" and body["scope"] == "api_process_only" and "ok" not in body
+
+
+def test_a_job_running_now_is_ok_until_it_overruns(paths):
+    units = all_units()
+    units["mm-sim"].update(ActiveState="activating", ExecMainExitTimestamp="", ExecMainStartTimestamp="Tue 2026-12-08 03:15:00 UTC")
+    assert _health(paths, units)["status"] == "healthy"
+    units["mm-sim"]["ExecMainStartTimestamp"] = "Mon 2026-12-07 23:00:00 UTC"     # running 4h20m against a 2h gap
+    assert _health(paths, units)["status"] == "degraded"

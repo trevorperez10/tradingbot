@@ -1,5 +1,5 @@
 import type { Health } from "../types";
-import { ago } from "../format";
+import { ago, isNum } from "../format";
 
 const NAV = ["Overview", "Strategies", "Backtests", "Paper Trading", "Live Trading", "Markets", "Analytics", "Data", "Execution", "Risk"];
 const ICON: Record<string, string> = {
@@ -9,11 +9,19 @@ const ICON: Record<string, string> = {
   Execution: "M13 2L4 14h7l-1 8 9-12h-7z", Risk: "M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z",
 };
 
-export default function Sidebar({ health }: { health: Health | undefined }) {
-  const feeds = health?.feeds ?? [];
-  const bad = feeds.filter((f) => !f.ok);
-  const svcBad = health?.services ? Object.entries(health.services).filter(([, s]) => s !== "active") : [];
-  const healthy = feeds.length > 0 && bad.length === 0 && svcBad.length === 0;
+const DOT: Record<string, string> = { ok: "bg-pos", idle: "bg-muted", info: "bg-muted", stale: "bg-[#f59e0b]", down: "bg-neg", unknown: "bg-line" };
+const GROUPS: [string, string][] = [["feed", "Feeds (heartbeat)"], ["data", "Data written"], ["service", "Services"], ["job", "Scheduled jobs"], ["strategy", "Strategies"]];
+
+// Trading-system health from /api/overview. "Healthy" needs every required component confirmed ok: a component the API
+// couldn't check is "unknown", never green. The API answering says nothing about the trading system.
+export default function Sidebar({ health, apiError }: { health: Health | undefined; apiError?: boolean }) {
+  const st = apiError ? "api" : health?.status ?? "none";
+  const head: Record<string, [string, string]> = {
+    healthy: ["System healthy", "text-pos"], degraded: ["Needs attention", "text-[#f59e0b]"], unknown: ["Health unknown", "text-muted"],
+    api: ["API unreachable", "text-neg"], none: ["No status data", "text-muted"],
+  };
+  const [title, cls] = head[st];
+  const comps = health?.components ?? [];
   return (
     <aside className="hidden lg:flex w-[208px] shrink-0 flex-col border-r border-line bg-[#0d121b]">
       <div className="flex items-center gap-2 px-4 py-4">
@@ -22,7 +30,7 @@ export default function Sidebar({ health }: { health: Health | undefined }) {
         </div>
         <div className="text-[14px] font-semibold">Tradingbot</div>
       </div>
-      <nav className="flex-1 px-2">
+      <nav className="px-2">
         {NAV.map((n) => {
           const active = n === "Overview";
           return (
@@ -34,18 +42,30 @@ export default function Sidebar({ health }: { health: Health | undefined }) {
           );
         })}
       </nav>
-      <div className="m-3 rounded-lg border border-line bg-panel p-3 text-[11px]">
-        <div className={`mb-1.5 flex items-center gap-2 font-semibold ${!feeds.length ? "text-muted" : healthy ? "text-pos" : "text-[#f59e0b]"}`}>
-          <span className={`h-2 w-2 rounded-full ${!feeds.length ? "bg-muted" : healthy ? "bg-pos" : "bg-[#f59e0b]"}`} />
-          {!feeds.length ? "No status data" : healthy ? "System healthy" : "Needs attention"}
-        </div>
-        {feeds.map((f) => (
-          <div key={f.name} className="flex justify-between gap-2 text-muted">
-            <span className="truncate">{f.name.split(" (")[0].replace(" + trader", "")}</span>
-            <span className={f.ok ? "" : "text-[#f59e0b]"}>{ago(f.age_s)}</span>
-          </div>
-        ))}
-        {svcBad.map(([s, st]) => <div key={s} className="text-neg">{s}: {st}</div>)}
+      <div className="m-3 mt-auto max-h-[60vh] overflow-y-auto rounded-lg border border-line bg-panel p-3 text-[11px]">
+        <div className={`mb-1 flex items-center gap-2 font-semibold ${cls}`}>{title}</div>
+        <div className="mb-2 text-[10px] text-muted">API: {apiError ? "not responding" : health ? "responding" : "—"}</div>
+        {GROUPS.map(([g, label]) => {
+          const cs = comps.filter((c) => c.group === g);
+          if (!cs.length) return null;
+          return (
+            <div key={g} className="mb-2">
+              <div className="label mb-0.5">{label}</div>
+              {cs.map((c) => (
+                <div key={c.name} className="flex items-center justify-between gap-2 text-muted"
+                  title={[c.detail, c.last_error && `last: ${c.last_error}`, isNum(c.errors) && `${c.errors} errors since start`].filter(Boolean).join(" · ")}>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT[c.status]}`} />
+                    <span className="truncate">{c.name.replace(": last order sent", "").replace(": last order", "").replace(": last trade", "")}</span>
+                  </span>
+                  <span className={`shrink-0 ${c.status === "stale" || c.status === "down" ? "text-[#f59e0b]" : ""}`}>
+                    {c.status === "unknown" ? "?" : c.status === "down" ? "down" : isNum(c.age_s) ? ago(c.age_s) : c.group === "strategy" && c.detail ? c.detail.split(" ")[0] : "—"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          );
+        })}
       </div>
     </aside>
   );

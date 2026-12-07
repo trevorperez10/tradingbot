@@ -236,9 +236,33 @@ A second, faster dashboard beside Streamlit. Only the Overview page exists so fa
 - Server: `deploy/tradingbot-web.service` (uvicorn on 127.0.0.1:8502, `MemoryMax=400M`); `deploy.sh` enables it when
   `web/dist/index.html` exists. **Live on the server since Dec 7 2026 17:16 UTC** (first install copied only `webapi/`,
   `web/dist` and the unit, so the trader wasn't restarted; ~0.6s an overview, ~180 MB). The Mac tunnel (`deploy/mac/install_tunnel.sh`) forwards 8502 as well as 8501 (re-run it).
-- Known gap (Dec 7 2026): the server's Kalshi tax ledger tags every position `manual` since `lag_trades.db` was deleted
-  (the bot/manual split came from its `live_orders`), so the retired Kalshi book shows no data. The Nov 30 local copy
-  (`tax/ledger-2026.csv`) still has 684 bot rows.
+- Definitions (fixed Dec 7 2026, hand-checked in `tests/test_webapi.py`): wins / losses / expected win rate are **per position**
+  (match + team; paper buys both teams, which per match read as "void"); ROI and its SE stay clustered by match. Fill rate =
+  orders with a fill / orders sent (error + pending included, as the trader counts); fill fraction = contracts filled /
+  asked over orders with a known outcome. Risk room also subtracts error / pending orders of the last 24h at full size.
+  "Previous period" = the same window shifted back whole UTC days (Today vs yesterday to the same time). Each book carries
+  its fee basis; Polymarket US rebates received (`tax-pmus/cash-2026.csv`) are shown beside real money, never added in.
+- Health (`health()`): components (feed heartbeats with error count and status note, newest quote row, mm_conn sockets,
+  systemd services and timer jobs, last order per book, real money on/off, stop file), each ok / stale / down / idle /
+  info / unknown. Overall "healthy" only if every required one is ok; anything systemd can't confirm is "unknown", never
+  green. `/api/health` only says the API process answers. The journal isn't readable by `bot`, so no journal errors.
+- Kalshi book: `kalshi_attribution.py` positions with class `bot` (`TB_KALSHI_ATTRIBUTION`, server
+  `/var/lib/tradingbot/tax-attribution/attribution_positions.csv`); mixed / unknown / manual are counted and excluded.
+
+## Kalshi bot / manual attribution (kalshi_attribution.py; Dec 7 2026)
+
+The server's tax ledger tags every Kalshi position `manual` since `lag_trades.db` was deleted (the split came from its
+`live_orders`). `kalshi_attribution.py extract --db archive-copy --sha256 ... --out tax/attribution/kalshi_bot_orders.json`
+saves the bot's own order log once (3,327 orders, source sha256 f1c02d67...e68c, from `archive/lag_trades.db.gz`);
+`reconcile --orders ... --fills fills.json --settlements settlements.json --out DIR` writes `attribution_fills.csv`,
+`attribution_positions.csv` and `report.txt`, deterministically and without touching its inputs.
+- A fill is `bot` only on an exact Kalshi `order_id` match with the bot's log; `unknown` if a send with no response (no
+  order id, not a 4xx) on the same market could explain it (buy, price <= limit, within 2s before / 120s after); else
+  `manual` (`before_bot_log`, `after_bot_log`, `order_id_not_in_bot_log`). Duplicate fills collapse; conflicting copies,
+  logged-vs-exchange fill counts and settlement mismatches are reported, never fixed. Positions: bot / manual / mixed / unknown.
+- Result (fills to Dec 6): 1,873 bot, 104 manual, 0 unknown fills; 838 bot positions (closed P&L -$1.56), 95 manual
+  (-$25.11); every logged fill count matches the exchange; identical to the Nov 30 ledger's 684 bot / 69 manual.
+- `tax_ledger.py` and its outputs are unchanged: wiring the attribution into the tax files is the user's decision.
 
 ## Copy trading (copytrader.py)
 

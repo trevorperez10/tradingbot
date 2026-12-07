@@ -55,11 +55,11 @@ export default function Kpis({ o, book, setBook }: { o: Overview; book: string; 
       {!b ? <div className="panel p-4 text-[12px] text-muted">No trading books found in the database.</div> : (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
           <Tile label="Net P&L (settled)" value={usd(b.pnl, true)} valueClass={tone(b.pnl)}
-            sub={<>ROI {pct(b.roi, 1, true)} ± {pct(b.roi_se)} · {b.matches} matches{isNum(b.prior_pnl) && <> · prior {usd(b.prior_pnl, true)}</>}</>}>
+            sub={<>ROI {pct(b.roi, 1, true)} ± {pct(b.roi_se)} · {b.matches} matches{isNum(b.prior_pnl) && <> · {o.range.key === "today" ? "yesterday to this time" : "previous period"} {usd(b.prior_pnl, true)}</>}</>}>
             <Spark b={b} />
           </Tile>
           <Tile label="Win rate" value={pct(b.win_rate)}
-            sub={isNum(b.expected_win_rate) ? <>priced {pct(b.expected_win_rate)} · {b.wins}W {b.losses}L</> : <>{b.wins}W {b.losses}L{b.voids ? ` ${b.voids} void` : ""}</>} />
+            sub={isNum(b.expected_win_rate) ? <>priced {pct(b.expected_win_rate)} · {b.wins}W {b.losses}L positions</> : <>{b.wins}W {b.losses}L positions{b.voids ? ` · ${b.voids} void` : ""}</>} />
           <Tile label="Avg edge at signal" value={pct(b.avg_edge, 1, true)}
             sub={isNum(b.avg_edge) ? "claimed vs global, cost-weighted" : "not recorded for this book"} />
           <Tile label="Avg slippage" value={cents(b.avg_slippage_c)}
@@ -67,6 +67,12 @@ export default function Kpis({ o, book, setBook }: { o: Overview; book: string; 
           <Tile label="Open positions" value={num(b.open_matches)} sub={<>{usd(b.open_cost)} at cost</>} />
           <Tile label="Active strategies" value={num(o.active.running)}
             sub={Object.entries(o.active.by_evidence).map(([k, v]) => `${v} ${k.replace("_", " ")}`).join(" · ") || "none"} />
+        </div>
+      )}
+      {b && (
+        <div className="mt-1.5 text-[11px] text-muted">
+          Fees: {b.fee_basis}{isNum(b.fees) && <> · {usd(b.fees)} on settled positions</>}
+          {b.key === "pmus_real" && o.rebates && <> · rebates received so far (account-wide, not in P&L): {usd(o.rebates.total)}</>}
         </div>
       )}
     </div>

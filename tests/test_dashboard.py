@@ -742,3 +742,15 @@ def test_dashboard_metrics_for_the_trader():
     assert m["to_stop"] == pytest.approx(T.PmusLimits().max_total_loss) and m["blocked"] == {"match cap": 1}   # sent before the stage: not counted
     assert D.pmus_trader_metrics(o, "shadow") is None
 
+
+
+def test_rows_since_matches_a_full_count():
+    """The rowid binary search that replaced `COUNT(*) WHERE ts >= ?` on the multi-GB logs gives the same answer."""
+    import sqlite3
+    import dashboard as D
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (ts REAL)")
+    assert D.rows_since(con, "t", 0) == 0 and D.first_rowid_since(con, "t", 0) is None
+    con.executemany("INSERT INTO t VALUES (?)", [(float(x),) for x in range(1000, 2000, 3)])
+    for since in (0, 999.5, 1000, 1001, 1500, 1998, 1999, 5000):
+        assert D.rows_since(con, "t", since) == con.execute("SELECT COUNT(*) FROM t WHERE ts >= ?", (since,)).fetchone()[0], since
