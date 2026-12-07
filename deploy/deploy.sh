@@ -44,16 +44,14 @@ ssh "$TARGET" "set -e
     $APP/deploy/mm-logger.service $APP/deploy/mm-sim.service $APP/deploy/mm-sim.timer \
     $APP/deploy/mmk-logger.service $APP/deploy/mmk-sim.service $APP/deploy/mmk-sim.timer /etc/systemd/system/
   sudo systemctl daemon-reload
-  sudo systemctl enable lagtrader >/dev/null
-  sudo systemctl enable --now lagtrader-settle.timer >/dev/null
+  # Kalshi lag bot (lagtrader + its hourly settle) retired Dec 6 2026, user's decision: data archived, keep both off.
+  sudo systemctl disable --now lagtrader lagtrader-settle.timer >/dev/null 2>&1 || true
   sudo systemctl enable --now tax-ledger.timer >/dev/null
   sudo systemctl enable --now pmus-tax-ledger.timer >/dev/null
-  sudo systemctl restart lagtrader
   sudo systemctl disable --now lagtrader-tennis >/dev/null 2>&1 || true   # retired Nov 25 2026 (its data stays)
   sudo systemctl enable pmus-logger >/dev/null
   sudo systemctl restart pmus-logger
-  sudo systemctl enable arb-logger >/dev/null
-  sudo systemctl restart arb-logger   # read-only arbitrage depth log
+  sudo systemctl disable --now arb-logger >/dev/null 2>&1 || true   # arbitrage depth log retired Dec 6 2026 (question answered)
   if [ -f /etc/tradingbot/pmus.env ]; then sudo systemctl enable mm-logger >/dev/null; sudo systemctl restart mm-logger; sudo systemctl enable --now mm-sim.timer >/dev/null; sudo systemctl enable mmk-logger >/dev/null; sudo systemctl restart mmk-logger; sudo systemctl enable --now mmk-sim.timer >/dev/null; fi   # resting-order test logs (need the US key)
   sudo systemctl enable lagtrader-dashboard >/dev/null
   sudo systemctl restart lagtrader-dashboard
