@@ -13,3 +13,9 @@ __pycache__/
 *.key
 tax/
 archive/
+
+# web frontend build output and deps
+web/node_modules/
+web/dist/
+data_snap/
+web/*.tsbuildinfo

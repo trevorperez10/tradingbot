@@ -1,0 +1,14 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html, body, #root { height: 100%; }
+body { font-feature-settings: "tnum" 1; -webkit-font-smoothing: antialiased; }
+.panel { @apply bg-panel border border-line rounded-lg; }
+.panel-h { @apply flex items-center justify-between px-4 pt-3 pb-2 text-[13px] font-semibold text-ink; }
+.label { @apply text-[11px] uppercase tracking-wide text-muted; }
+.num { @apply font-mono tabular-nums; }
+table.t { @apply w-full text-[12px]; }
+table.t th { @apply text-left font-medium text-muted px-3 py-1.5 border-b border-line whitespace-nowrap; }
+table.t td { @apply px-3 py-1.5 border-b border-line/60 whitespace-nowrap; }
+table.t tr:last-child td { @apply border-b-0; }

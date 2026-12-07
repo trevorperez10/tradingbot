@@ -31,6 +31,7 @@ cat > "$PLIST" <<EOF
     <string>-o</string><string>ServerAliveCountMax=3</string>
     <string>-o</string><string>ConnectTimeout=15</string>
     <string>-L</string><string>8501:127.0.0.1:8501</string>
+    <string>-L</string><string>8502:127.0.0.1:8502</string>
     <string>$TARGET</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -44,4 +45,4 @@ EOF
 plutil -lint "$PLIST" >/dev/null
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "installed $PLIST; dashboard at http://localhost:8501 (log: $LOG)"
+echo "installed $PLIST; dashboards at http://localhost:8501 (Streamlit) and http://localhost:8502 (web) (log: $LOG)"

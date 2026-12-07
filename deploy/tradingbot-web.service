@@ -1,0 +1,23 @@
+[Unit]
+Description=Read-only web dashboard (FastAPI + built React app, localhost only; view through an SSH tunnel)
+After=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+Environment=TB_PMUS_DB=/var/lib/tradingbot/pmus.db
+Environment=TB_MM_DB=/var/lib/tradingbot/mm.db
+Environment=TB_MMK_DB=/var/lib/tradingbot/mmk.db
+Environment=TB_KALSHI_LEDGER=/var/lib/tradingbot/tax/ledger-2026.csv
+# 127.0.0.1 only. Reach it with  ssh -N -L 8502:127.0.0.1:8502 root@HOST  then open http://localhost:8502
+ExecStart=/opt/tradingbot/.venv/bin/uvicorn webapi.app:app --host 127.0.0.1 --port 8502 --workers 1 --no-access-log
+Restart=always
+RestartSec=10
+MemoryMax=400M
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
