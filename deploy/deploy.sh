@@ -21,7 +21,8 @@ ssh "$TARGET" "set -e
 
 echo "== code"
 rsync -az --delete --exclude '.venv/' --exclude '.git/' --exclude '__pycache__/' --exclude '.pytest_cache/' \
-  --exclude '*.db' --exclude '*.db-*' --exclude 'research/' --exclude 'tax/' --exclude '.claude/' ./ "$TARGET:$APP/"
+  --exclude '*.db' --exclude '*.db-*' --exclude 'research/' --exclude 'tax/' --exclude '.claude/' \
+  --exclude 'archive/' --exclude 'data_snap/' --exclude '*.db.gz' --exclude 'web/node_modules/' ./ "$TARGET:$APP/"
 
 echo "== python environment"
 ssh "$TARGET" "set -e; cd $APP
@@ -38,7 +39,7 @@ ssh "$TARGET" "set -e; cd $APP
 echo "== service"
 ssh "$TARGET" "set -e
   sudo cp $APP/deploy/lagtrader.service $APP/deploy/lagtrader-settle.service $APP/deploy/lagtrader-settle.timer \
-    $APP/deploy/lagtrader-dashboard.service $APP/deploy/pmus-logger.service \
+    $APP/deploy/lagtrader-dashboard.service $APP/deploy/tradingbot-web.service $APP/deploy/pmus-logger.service \
     $APP/deploy/tax-ledger.service $APP/deploy/tax-ledger.timer \
     $APP/deploy/pmus-tax-ledger.service $APP/deploy/pmus-tax-ledger.timer $APP/deploy/arb-logger.service \
     $APP/deploy/mm-logger.service $APP/deploy/mm-sim.service $APP/deploy/mm-sim.timer \
@@ -55,6 +56,7 @@ ssh "$TARGET" "set -e
   if [ -f /etc/tradingbot/pmus.env ]; then sudo systemctl enable mm-logger >/dev/null; sudo systemctl restart mm-logger; sudo systemctl enable --now mm-sim.timer >/dev/null; sudo systemctl enable mmk-logger >/dev/null; sudo systemctl restart mmk-logger; sudo systemctl enable --now mmk-sim.timer >/dev/null; fi   # resting-order test logs (need the US key)
   sudo systemctl enable lagtrader-dashboard >/dev/null
   sudo systemctl restart lagtrader-dashboard
+  if [ -f $APP/web/dist/index.html ]; then sudo systemctl enable tradingbot-web >/dev/null; sudo systemctl restart tradingbot-web; fi   # web dashboard (build web/ on the laptop first)
   sleep 20
   systemctl --no-pager --lines=5 status lagtrader"
 echo "== done. Check it any time with: deploy/status.sh $TARGET"

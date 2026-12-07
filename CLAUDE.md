@@ -20,6 +20,8 @@ ODDSPAPI_API_KEY=... .venv/bin/python paper_trader.py --live --games cs2 --secon
 .venv/bin/python paper_trader.py --settle-live                          # later: settle open live trades from Kalshi results (free)
 .venv/bin/streamlit run dashboard.py                                   # dashboard at http://localhost:8501 (reads paper_trades.db)
 DASHBOARD_DB=seeds_50.db .venv/bin/streamlit run dashboard.py          # open a different DB by default
+cd web && npm install && npm run build && cd ..                         # build the web dashboard (Node 20, laptop only)
+TB_PMUS_DB=pmus.db .venv/bin/uvicorn webapi.app:app --port 8502         # web dashboard (read-only API + built app) at http://localhost:8502
 ODDSPAPI_API_KEY=... .venv/bin/streamlit run dashboard.py              # enables the live Coverage scan button
 ODDSPAPI_API_KEY=... .venv/bin/python coverage.py --games cs2           # record a matcher coverage scan (~2 OddsPapi requests)
 .venv/bin/python copytrader.py backfill --days 30                       # Polymarket esports history -> copytrade.db (free, ~1-2h for 30 days)
@@ -208,6 +210,35 @@ Assumes Pinnacle moves slowly, so only Kalshi is polled quickly.
 - The cumulative P&L x-axis defaults to settled-trade order. Simulated runs overlap in wall time, so fill time is only meaningful for live runs.
 - Data is cached per DB file mtime, so new trades or scans show on the next rerun.
 - Tests use `streamlit.testing.v1.AppTest` (`tests/test_dashboard.py`). Keep the dashboard importable headless: no blocking calls at import, and every external call behind a button.
+
+## Web dashboard (webapi/, web/; since Dec 7 2026)
+
+A second, faster dashboard beside Streamlit. Only the Overview page exists so far; the other nav items are placeholders.
+- `webapi/data.py` reads the databases **read-only** (`mode=ro` + `PRAGMA query_only`) with small direct queries (no
+  `load_pmus` / `mm_sim` loaders; ~0.7s for the overview). `webapi/app.py` (FastAPI) has GET routes only:
+  `/api/overview?range=today|7d|30d|90d|all` (15s cache) and the built app (`web/dist`) with an SPA fallback.
+  `tests/test_webapi.py` checks read-only connections, GET-only routes, no `executor` import, and hand-computed figures.
+- Paths from env: `TB_PMUS_DB`, `TB_MM_DB`, `TB_MMK_DB`, `TB_KALSHI_LEDGER` (default: the server paths, then the repo).
+- **Evidence levels are never pooled.** Each book is its own ledger with one tag: `pmus_real` (pmus_orders live, filled;
+  commission charged), `pmus_shadow`, `pmus_paper_hold` (pmus_paper), `pmus_prematch_paper` (pmus_pre_paper),
+  `kalshi_lag_real` (tax ledger rows with `source=bot`). Backtests have no daily series: the chart never draws them; the
+  registry's passes / leads are listed as reference text. Missing numbers are null and shown as "—", never 0.
+- Definitions: P&L / ROI count positions **settled** in the range (by settlement time), ROI pooled with SE clustered by
+  match; win = payout >= 0.99 a contract, counted by match; avg edge and slippage (fill - ask, cents, contract-weighted)
+  are over positions **entered** in the range; fill rate = filled / (filled + unfilled IOCs), blocked signals excluded;
+  risk figures use `PmusLimits` and stage 2 (`stage_start`).
+- Real money counts **the current stage only** (orders sent from `PmusLimits.stage_start`), like the trader's report and
+  its stop (user's decision, Dec 7 2026); stage 1 (Nov 28 19:25-21:55 UTC, -$54.12 settled) is shown as a separate note
+  (`real_earlier_stages`), never added in. The weekly 70% fee rebate is not counted.
+- Frontend: React + TypeScript + Vite + Tailwind + ECharts in `web/`, built on the laptop (`npm run build`); the server
+  has no Node and serves `web/dist`. `npm run dev` proxies `/api` to 8502. Colours are fixed per evidence level
+  (`web/src/format.ts`). `node_modules/` and `dist/` are git-ignored, so build before `deploy.sh`.
+- Server: `deploy/tradingbot-web.service` (uvicorn on 127.0.0.1:8502, `MemoryMax=400M`); `deploy.sh` enables it when
+  `web/dist/index.html` exists. **Live on the server since Dec 7 2026 17:16 UTC** (first install copied only `webapi/`,
+  `web/dist` and the unit, so the trader wasn't restarted; ~0.6s an overview, ~180 MB). The Mac tunnel (`deploy/mac/install_tunnel.sh`) forwards 8502 as well as 8501 (re-run it).
+- Known gap (Dec 7 2026): the server's Kalshi tax ledger tags every position `manual` since `lag_trades.db` was deleted
+  (the bot/manual split came from its `live_orders`), so the retired Kalshi book shows no data. The Nov 30 local copy
+  (`tax/ledger-2026.csv`) still has 684 bot rows.
 
 ## Copy trading (copytrader.py)
 
