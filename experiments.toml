@@ -1,0 +1,822 @@
+# Registry of experiments. Format and rules: experiments.py. Created Dec 4 2026 from CLAUDE.md and the code.
+# Never edit a verdict or a rule hash silently: add an entry to `changes` (date, from, to, reason).
+# rule.since = "fixed": the hash was recorded when the rule was fixed and is re-verified here.
+# rule.since = "registry": hashed when this registry was created; catches later edits only.
+# variants: variants / cells compared before a pick, where CLAUDE.md records a count; left out when not recorded.
+
+# ============================================================ Kalshi esports lag strategy
+
+[[experiment]]
+id = "kalshi_lag_backtest_90d"
+title = "Kalshi in-play prints below the Polymarket price, 90 days"
+markets = ["kalshi", "polymarket"]
+status = "lead"
+evidence = "historical_backtest"
+verdict_date = "2026-11-09"
+summary = "In-play 0-4% below Polymarket paid +2.4% / +6.8% at 2s (t 2.5 / 3.9); bigger gaps ~0. Prints are asks someone took, so it needed a forward test."
+
+[[experiment]]
+id = "kalshi_lag_diagnostics"
+title = "Who moves after a lag signal; is it a favourite bias"
+markets = ["kalshi", "polymarket"]
+status = "descriptive"
+evidence = "descriptive"
+verdict_date = "2026-11-15"
+summary = "Kalshi closes 60-75% of the gap; favourites 65-85% at 1-4% cheaper +4.1% (t 2.2); underdogs lose at every gap."
+
+[[experiment]]
+id = "kalshi_lag_paper"
+title = "Lag bot paper trades (lagtrader.py), rules since Nov 12"
+markets = ["kalshi", "polymarket"]
+status = "stopped"
+evidence = "paper"
+fixed = "2026-11-12"
+verdict_date = "2026-12-06"
+summary = "Retired Dec 6 (user's decision, server disk): replay +0.7% (t 0.57) on 516 matches since Nov 23; forward test failed. Data in archive/lag_trades.db.gz."
+
+[[experiment]]
+id = "kalshi_lag_shadow"
+title = "Lag bot shadow orders (shadow.py)"
+markets = ["kalshi"]
+status = "stopped"
+evidence = "shadow"
+fixed = "2026-11-14"
+verdict_date = "2026-12-06"
+summary = "Simulated IOC fills against production books for every signal; ~80% fill rate in Nov."
+
+[[experiment]]
+id = "kalshi_lag_real"
+title = "Lag bot tiny real-money stage"
+markets = ["kalshi"]
+status = "stopped"
+evidence = "real"
+fixed = "2026-11-16"
+verdict_date = "2026-12-03"
+summary = "Stopped for good by the $0 total-loss floor at -$1.58 settled since Nov 16; the user decided to leave it stopped."
+
+[[experiment]]
+id = "kalshi_lag_followup_grid"
+title = "Follow-up replay grid: band, match cap, hold"
+markets = ["kalshi", "polymarket"]
+status = "not_supported"
+evidence = "simulated_fill"
+verdict_date = "2026-11-11"
+variants = 8
+summary = "In-sample every effect small, t ~0; hold30s alone worse (-4.6%). Live rules unchanged."
+
+[[experiment]]
+id = "kalshi_lag_underdog_floor"
+title = "Skip sides Polymarket rates under 35%"
+markets = ["kalshi", "polymarket"]
+status = "lead"
+evidence = "simulated_fill"
+fixed = "2026-11-12"
+summary = "Underdogs won 7% vs 24% priced; every ask -24% (t -2.5); adopted live Nov 12 on in-sample evidence."
+
+[[experiment]]
+id = "kalshi_lag_forward_ab"
+title = "Frozen forward test: A skip sides under 50%, B skip gaps over 3%"
+markets = ["kalshi", "polymarket"]
+status = "fail"
+evidence = "simulated_fill"
+fixed = "2026-11-23"
+verdict_date = "2026-12-04"
+variants = 2
+summary = "Both FAIL at the 150th settled match (to Nov 26 13:00 UTC): the every-ask buys they remove made money (A +46.7%, B +74.5%, t < 1.3). Same on all 516 matches to Dec 4. Live rules unchanged."
+notes = "Run late (due ~Nov 28, never recorded) with research/lag_forward_verdict.py, which cuts at the rule's 150 matches; the frozen code is unchanged. Information only, not actionable: on all data the live replay's own trades on 35-50% sides lost -$274.73 (t -2.88) while every ask on them made +18.7%."
+[experiment.rule]
+path = "lag_replay.py"
+scope = "file"
+start = "# Forward test FROZEN"
+end = "\n\n\n"
+value = "b1d1fa95"
+
+[[experiment]]
+id = "kalshi_lag_wait_recheck_90d"
+title = "Wait-and-recheck filter on 90 days"
+markets = ["kalshi", "polymarket"]
+status = "pass_not_replicated"
+evidence = "historical_backtest"
+verdict_date = "2026-11-25"
+summary = "Passed its rule on history (kept +10.3%, t 3.6) but didn't replicate on live matches (paper -3.8% vs +2.0%)."
+[experiment.rule]
+path = "research/lag_filter90.py"
+value = "d59aabc0"
+
+[[experiment]]
+id = "kalshi_lag_retune_search"
+title = "Retune / pivot search: static taker cells, linear model, maker variants"
+markets = ["kalshi", "polymarket"]
+status = "fail"
+evidence = "historical_backtest"
+verdict_date = "2026-11-25"
+variants = 65
+summary = "41 taker cells none at train t >= 3; linear model FAIL; 24 maker variants lose in-play. Nothing passed."
+
+[[experiment]]
+id = "kalshi_prints_vs_quotes"
+title = "History vs live disagreement"
+markets = ["kalshi", "polymarket"]
+status = "void"
+evidence = "descriptive"
+verdict_date = "2026-11-25"
+summary = "Pre-set verdict used biased equal weighting and is void; unbiased, first $20 of each match +0.8% +/- 1.5."
+[experiment.rule]
+path = "research/prints_vs_quotes.py"
+value = "bc2a66ff"
+
+[[experiment]]
+id = "kalshi_lag_sizing"
+title = "Sizing study for the Kalshi lag bot"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "simulated_fill"
+verdict_date = "2026-11-28"
+summary = "Keep quarter Kelly; every rule lost in test; no first-signal effect."
+[experiment.rule]
+path = "research/kalshi_sizing_study.py"
+scope = "file"
+algo = "sha1"
+since = "fixed"
+value = "33b92c2b"
+
+[[experiment]]
+id = "kalshi_lag_per_map"
+title = "Per-map version of the lag backtest"
+markets = ["kalshi", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-12"
+summary = "Map +0.7% (t 0.41) vs match +2.2% (t 1.06) on the live rules; not better."
+
+[[experiment]]
+id = "maps_vs_match"
+title = "Does the match price lag map results / map prices"
+markets = ["kalshi", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+fixed = "2026-12-01"
+verdict_date = "2026-12-02"
+summary = "Kalshi pick train +10.0% -> test -4.1%; Polymarket +4.2% -> +4.8% (t 1.1). First run's pass was selection-biased."
+[experiment.rule]
+path = "research/maps_vs_match.py"
+value = "11a8b9a5"
+
+[[experiment]]
+id = "kalshi_prematch_maker"
+title = "Pre-match maker on Kalshi, tennis and esports"
+markets = ["kalshi", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+summary = "Tennis every variant loses; esports pick train +6.4% -> test -1.3%."
+[experiment.rule]
+path = "research/kalshi_prematch_maker.py"
+scope = "doc_clean"
+algo = "sha1"
+since = "fixed"
+value = "35bb40dc"
+
+[[experiment]]
+id = "kalshi_liquidity_rewards"
+title = "Kalshi liquidity rewards vs pick-off losses"
+markets = ["kalshi"]
+status = "fail"
+evidence = "historical_backtest"
+verdict_date = "2026-11-25"
+summary = "Rewards roughly cancel pick-offs; the 'quiet third' passed only by look-ahead, loses chosen on week 1."
+[experiment.rule]
+path = "research/lip_study.py"
+value = "0d58ca45"
+
+[[experiment]]
+id = "kalshi_maker_90d"
+title = "Maker variants on 90 days (Polymarket- or Kalshi-anchored)"
+markets = ["kalshi", "polymarket"]
+status = "fail"
+evidence = "historical_backtest"
+verdict_date = "2026-11-25"
+variants = 24
+summary = "In-play loses 1-6% on history, 8-13% live."
+[experiment.rule]
+path = "research/maker_backtest.py"
+value = "599a1a63"
+
+[[experiment]]
+id = "kalshi_hedging_arb"
+title = "Same-match hedging and Kalshi + global Polymarket arbitrage"
+markets = ["kalshi", "polymarket"]
+status = "not_supported"
+evidence = "descriptive"
+verdict_date = "2026-11-12"
+summary = "Kalshi-only pairs vanish after fees; cross-venue ~$160/day upper bound, global not open to US persons."
+
+[[experiment]]
+id = "kalshi_capacity"
+title = "Lag bot capacity by bankroll"
+markets = ["kalshi"]
+status = "descriptive"
+evidence = "simulated_fill"
+verdict_date = "2026-11-14"
+summary = "Books cap deployment around $5-10k a day."
+
+[[experiment]]
+id = "esports_feed_study"
+title = "Live game-state feeds"
+markets = ["polymarket", "kalshi"]
+status = "not_supported"
+evidence = "descriptive"
+verdict_date = "2026-11-30"
+summary = "Free feeds carry the spectator delay; undelayed data is licensed to sportsbooks. No-go at this scale."
+
+# ============================================================ Copy trading
+
+[[experiment]]
+id = "copy_trading_esports"
+title = "Copy Polymarket esports wallets as a taker on Kalshi"
+markets = ["polymarket", "kalshi"]
+status = "fail"
+evidence = "historical_backtest"
+verdict_date = "2026-11-08"
+summary = "Picked wallets beat the field by ~12.5 points but net -0.6% to -1.1% after costs; edge shrinking."
+
+[[experiment]]
+id = "copy_trading_tennis"
+title = "Copy Polymarket tennis wallets"
+markets = ["polymarket"]
+status = "fail"
+evidence = "historical_backtest"
+verdict_date = "2026-11-08"
+summary = "Picked wallets negative before costs (-1.3% to -2.3%)."
+
+# ============================================================ Tennis on Kalshi
+
+[[experiment]]
+id = "tennis_lag_backtest"
+title = "Tennis version of the lag backtest"
+markets = ["kalshi", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-14"
+summary = "Every gap band loses (live rules -2.3%, t -2.7): Kalshi is right, Polymarket stale."
+
+[[experiment]]
+id = "tennis_favourites_backtest"
+title = "Kalshi tennis favourites win +4-5%"
+markets = ["kalshi"]
+status = "retracted"
+evidence = "historical_backtest"
+verdict_date = "2026-11-14"
+summary = "Artifact of a partial download whose failures correlated with outcomes."
+
+[[experiment]]
+id = "tennis_favourites_forward"
+title = "Kalshi tennis favourites paper trader"
+markets = ["kalshi"]
+status = "stopped"
+evidence = "paper"
+fixed = "2026-11-14"
+verdict_date = "2026-11-25"
+summary = "Built on the retracted result; service stopped Nov 25 with the user's OK before its 14-day look."
+
+[[experiment]]
+id = "tennis_other_approaches"
+title = "Other Kalshi tennis approaches (momentum, maker side, reverse lag, pre-match 90-97c)"
+markets = ["kalshi", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-15"
+summary = "Pre-match 90-97c passed dollar-weighted but loses equal-weighted (informed flow); rest negative or t < 1."
+[experiment.rule]
+path = "research/tennis_explore.py"
+value = "e9a62b2c"
+
+[[experiment]]
+id = "tennis_informed_flow"
+title = "Pre-match 90-97c with 5+ prints in 10 min"
+markets = ["kalshi"]
+status = "lead"
+evidence = "historical_backtest"
+verdict_date = "2026-11-15"
+summary = "Post-hoc: won 98.7-100% at ~93c; never tested forward (needs a live trade-tape log)."
+[experiment.rule]
+path = "research/tennis_pre90.py"
+value = "65e70588"
+
+# ============================================================ Polymarket US vs global (esports)
+
+[[experiment]]
+id = "pmus_backtest"
+title = "Polymarket US vs global 1-minute history"
+markets = ["polymarket_us", "polymarket"]
+status = "lead"
+evidence = "historical_backtest"
+verdict_date = "2026-11-25"
+summary = "+2.8% / +4.7% at 60 / 70s offsets; rises with offset (look-ahead risk); worth logging live, nothing more."
+[experiment.rule]
+path = "research/pmus_backtest.py"
+value = "f27c40dc"
+
+[[experiment]]
+id = "pmus_price_rule"
+title = "Value left 60s after a gap fill (frozen rule)"
+markets = ["polymarket_us", "polymarket"]
+status = "pass"
+evidence = "price_log"
+fixed = "2026-11-25"
+verdict_date = "2026-11-30"
+variants = 1
+live = "logging"
+summary = "Look 1 PASS: +6.94% +/- 1.04% (t 6.71), 1,807 buys, 177 matches. Price evidence only, not match results."
+[experiment.rule]
+path = "pmus_score.py"
+value = "aae2a368"
+
+[[experiment]]
+id = "pmus_paper_hold"
+title = "Paper account: every filled gap held to the result (frozen)"
+markets = ["polymarket_us"]
+status = "collecting"
+evidence = "paper"
+fixed = "2026-11-25"
+variants = 1
+live = "paper"
+summary = "Look 1 (300 matches) undecided: +$174 on 385 matches (+1.7% +/- 3.0) on Dec 6; next look at 600."
+[experiment.rule]
+path = "pmus_paper.py"
+value = "7bdbccbf"
+
+[[experiment]]
+id = "pmus_quick_sell"
+title = "Quick-sell account: sell at the US bid after ~3 min (frozen)"
+markets = ["polymarket_us"]
+status = "fail"
+evidence = "paper"
+fixed = "2026-11-25"
+summary = "FAIL by its rule; the bid minus the price paid only covers the two fees."
+[experiment.rule]
+path = "pmus_quick.py"
+value = "fb126654"
+
+[[experiment]]
+id = "pmus_cut_losers"
+title = "Cut-losers account (frozen)"
+markets = ["polymarket_us"]
+status = "fail"
+evidence = "paper"
+fixed = "2026-11-26"
+verdict_date = "2026-12-06"
+variants = 6
+live = "paper"
+summary = "FAIL by its rule (seen Dec 6): -$27.56 on 352 matches (-0.3% +/- 2.4). Picked from six policies on 30 matches; the backtest also said no."
+[experiment.rule]
+path = "pmus_cut.py"
+value = "ea933cf5"
+
+[[experiment]]
+id = "pmus_cut_backtest"
+title = "Cut-losers on history"
+markets = ["polymarket_us", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-26"
+summary = "HOLD +3.1%, CUT -2.3% (t -4.6): cutting sells into the spread."
+[experiment.rule]
+path = "research/pmus_cut_backtest.py"
+value = "5da97d28"
+
+[[experiment]]
+id = "pmus_stop_backtest"
+title = "Stop-losses on history"
+markets = ["polymarket_us", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-26"
+variants = 4
+summary = "Every stop 2.6-5.3 points below HOLD."
+[experiment.rule]
+path = "research/pmus_stop_backtest.py"
+value = "3dcc812c"
+
+[[experiment]]
+id = "pmus_floor_backtest"
+title = "Fixed-price floors on history"
+markets = ["polymarket_us", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-26"
+variants = 4
+summary = "Every floor below HOLD; sides touching a floor won about what the price said."
+[experiment.rule]
+path = "research/pmus_floor_backtest.py"
+value = "e233cacb"
+
+[[experiment]]
+id = "pmus_cap_backtest"
+title = "Per-match cap on history"
+markets = ["polymarket_us", "polymarket"]
+status = "descriptive"
+evidence = "historical_backtest"
+verdict_date = "2026-11-26"
+summary = "First buys of a match earn the most per dollar (seen, not tested); losses bounded by the cap."
+
+[[experiment]]
+id = "pmus_other_sports"
+title = "The US-follows-global gap in other sports"
+markets = ["polymarket_us", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-27"
+summary = "Esports control +3.5% (t 3.75); every other sport negative or t < 1."
+[experiment.rule]
+path = "research/pmus_sports_backtest.py"
+value = "5dfeff5b"
+
+[[experiment]]
+id = "pmus_niche_leagues"
+title = "The gap in niche leagues"
+markets = ["polymarket_us", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-27"
+summary = "No lead; minor esports and darts positive but concentrated in a few stale matches."
+[experiment.rule]
+path = "research/pmus_niche_backtest.py"
+value = "66bfcdbd"
+
+[[experiment]]
+id = "pmus_soccer"
+title = "The gap in soccer (three-way)"
+markets = ["polymarket_us", "polymarket"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+summary = "-0.6% +/- 2.3 (1,399 matches); US is the more accurate venue."
+[experiment.rule]
+path = "research/pmus_soccer.py"
+scope = "file"
+since = "fixed"
+value = "35421e6f"
+
+[[experiment]]
+id = "pmus_why_esports"
+title = "Why esports and not other sports"
+markets = ["polymarket_us", "polymarket"]
+status = "descriptive"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+summary = "The US price catches up only where global is the informed venue (esports 17% of the close at 15 min)."
+
+[[experiment]]
+id = "pmus_prematch_backtest"
+title = "Pre-match gaps on history"
+markets = ["polymarket_us", "polymarket"]
+status = "pass"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+summary = "PASS +9.1% (t 6.7); about half the profit is gaps over 50% (likely thin early quotes); <= 20% gaps +3.6% (t 2.5)."
+[experiment.rule]
+path = "research/pmus_prematch.py"
+scope = "doc_clean"
+since = "fixed"
+value = "417f1adf"
+
+[[experiment]]
+id = "pmus_prematch_paper"
+title = "Pre-match paper account (frozen)"
+markets = ["polymarket_us"]
+status = "collecting"
+evidence = "paper"
+fixed = "2026-12-01"
+variants = 1
+live = "paper"
+summary = "Looks at 150 / 300 / 500 settled matches; -$28 on 97 matches (-1.8% +/- 12.3) on Dec 6."
+[experiment.rule]
+path = "pmus_pre_paper.py"
+value = "b91c52ce"
+
+[[experiment]]
+id = "pmus_maker_history"
+title = "Resting bids on Polymarket US at 1.5s re-quotes, on the price log"
+markets = ["polymarket_us", "polymarket"]
+status = "not_supported"
+evidence = "simulated_fill"
+verdict_date = "2026-11-30"
+summary = "Fills adversely selected: negative markouts at every offset up to 4c; train pick -> test -2.3%."
+[experiment.rule]
+path = "research/pmus_maker_sim.py"
+scope = "doc_clean"
+algo = "sha1"
+since = "fixed"
+value = "c6add367"
+
+[[experiment]]
+id = "pmus_maker_subsecond"
+title = "Resting bids priced off global, sub-second log (frozen)"
+markets = ["polymarket_us", "polymarket"]
+status = "collecting"
+evidence = "simulated_fill"
+fixed = "2026-12-02"
+variants = 16
+live = "logging"
+summary = "Grid K 1-4c x 4 latencies; looks day 7 / 14 / 21; day 1.7: 1c held +12% +/- 8."
+[experiment.rule]
+path = "mm_sim.py"
+value = "f51337e2"
+
+[[experiment]]
+id = "pmus_maker_kalshi_anchor"
+title = "Resting bids on Polymarket US priced off Kalshi, one- and two-sided (frozen)"
+markets = ["polymarket_us", "kalshi"]
+status = "collecting"
+evidence = "simulated_fill"
+fixed = "2026-12-03"
+variants = 24
+live = "logging"
+summary = "Two grids of K 1-4c x 3 latencies; looks day 7 / 14 / 21; day 0.7: nothing distinguishable from 0."
+[experiment.rule]
+path = "mmk_sim.py"
+value = "83ad45e1"
+
+[[experiment]]
+id = "pmus_sizing_study"
+title = "Sizing on history: 1% of equity on the first gap"
+markets = ["polymarket_us", "polymarket"]
+status = "lead"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+summary = "Rule picked by its fixed criterion; test ROI +7.1% (t 2.04), drawdown 16.4%. First-gap edge +6.5% (t 3.4) was seen, not pre-set. Live sizing since Nov 30."
+[experiment.rule]
+path = "research/pmus_sizing_study.py"
+value = "9db36be4"
+
+[[experiment]]
+id = "pmus_kelly_backtest"
+title = "Quarter Kelly vs flat on history"
+markets = ["polymarket_us", "polymarket"]
+status = "descriptive"
+evidence = "historical_backtest"
+verdict_date = "2026-11-28"
+summary = "Quarter Kelly +6.2% / +10.5% at 60 / 70s; flat $5 went broke at 70s."
+
+[[experiment]]
+id = "pmus_trader_shadow"
+title = "Polymarket US trader, shadow mode"
+markets = ["polymarket_us"]
+status = "collecting"
+evidence = "shadow"
+fixed = "2026-11-27"
+live = "shadow"
+summary = "-$17.31 (-1.7%), fills 46% (Dec 6); real leads shadow by +9.0 points (1.0 SE)."
+
+[[experiment]]
+id = "pmus_trader_real"
+title = "Polymarket US trader, real money (stage 2)"
+markets = ["polymarket_us"]
+status = "collecting"
+evidence = "real"
+fixed = "2026-11-28"
+live = "real"
+summary = "+$30.05 on $561 (+5.4% +/- 6.3), 326 matches, fills 79% (Dec 6); stage 1 -$54.12. Stops: $150 total, $20/day, Dec 31 rebate end."
+
+[[experiment]]
+id = "pmus_latency"
+title = "Would a faster trader help"
+markets = ["polymarket_us", "polymarket"]
+status = "descriptive"
+evidence = "simulated_fill"
+fixed = "2026-12-04"
+verdict_date = "2026-12-04"
+summary = "Gaps last 0.2s median with ~1 contract on offer; 0.25s vs 1.5s poll is +$5 +/- 5 a day. Not worth building."
+[experiment.rule]
+path = "research/pmus_latency.py"
+value = "fdce8fc4"
+
+[[experiment]]
+id = "pmus_orderflow"
+title = "Who takes Polymarket US gaps (order flow)"
+markets = ["polymarket_us", "polymarket"]
+status = "descriptive"
+evidence = "descriptive"
+fixed = "2026-12-06"
+verdict_date = "2026-12-06"
+summary = "Gap-priced takers are 1.5% of US contracts and gain ~4c/ct vs global; 31% react in < 0.5s (bots), half the contracts come > 5s. 67% of gaps vanish by global flickering back; we were beaten to 14% of gaps."
+[experiment.rule]
+path = "research/pmus_orderflow.py"
+value = "3f5081b1"
+
+[[experiment]]
+id = "pmus_us_sports_kalshi"
+title = "Does Polymarket US lag Kalshi in US sports"
+markets = ["polymarket_us", "kalshi"]
+status = "fail"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+summary = "FAIL in every league and pooled; at 70s the venues agree to 0.6c."
+[experiment.rule]
+path = "research/kalshi_pmus_us_sports.py"
+value = "10531d43"
+
+[[experiment]]
+id = "post_match_stale"
+title = "Buying the decided side below $1"
+markets = ["kalshi", "polymarket_us"]
+status = "not_supported"
+evidence = "price_log"
+verdict_date = "2026-11-30"
+summary = "'Decided' sides lost 1.4-1.9%, about what 97-99c implies. Not worth trading."
+[experiment.rule]
+path = "research/post_match_stale.py"
+value = "4d7be4ce"
+
+# ============================================================ Cross-venue arbitrage
+
+[[experiment]]
+id = "kalshi_pmus_arb_backtest"
+title = "Kalshi + Polymarket US arbitrage on logged prices"
+markets = ["kalshi", "polymarket_us"]
+status = "not_supported"
+evidence = "price_log"
+verdict_date = "2026-11-30"
+summary = "Upper bound $140/day assumes full simultaneous fills; realistic $10-40/day; not worth building."
+
+[[experiment]]
+id = "arb_depth_log"
+title = "Arbitrage depth log, all sports"
+markets = ["kalshi", "polymarket_us"]
+status = "descriptive"
+evidence = "price_log"
+fixed = "2026-12-01"
+verdict_date = "2026-12-06"
+summary = "Stopped Dec 6 (question answered): after the paused-Kalshi flag $0-4 a day per group over 5.8 days."
+
+[[experiment]]
+id = "kalshi_pmus_nonsports"
+title = "Kalshi vs Polymarket US, non-sports"
+markets = ["kalshi", "polymarket_us"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-12-01"
+summary = "Train +9.0% -> test -5.8%; Kalshi leads (US does 96% of the closing); arbitrage ~0.6% margin."
+[experiment.rule]
+path = "research/kalshi_pmus_nonsports.py"
+start = "HISTORY RULE"
+since = "fixed"
+value = "e5f5bd6d"
+
+[[experiment]]
+id = "kalshi_pmus_tennis"
+title = "Buy Polymarket US tennis when cheaper than Kalshi"
+markets = ["kalshi", "polymarket_us"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-12-02"
+summary = "-0.5% +/- 0.6 (2,559 matches); a 0.6c follow is too small to pay spread and fee."
+[experiment.rule]
+path = "research/kalshi_pmus_tennis.py"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+value = "59222b92"
+
+[[experiment]]
+id = "leader_follower"
+title = "Which venue leads, every linkable pair"
+markets = ["kalshi", "polymarket", "polymarket_us"]
+status = "descriptive"
+evidence = "historical_backtest"
+verdict_date = "2026-12-02"
+summary = "Controls hold; new candidate: tennis PM US follows Kalshi (later backtested: not supported)."
+[experiment.rule]
+path = "research/leader_follower.py"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+value = "5a629b31"
+
+[[experiment]]
+id = "venue_volume"
+title = "Where Polymarket leads Kalshi by volume"
+markets = ["kalshi", "polymarket"]
+status = "descriptive"
+evidence = "descriptive"
+verdict_date = "2026-11-16"
+summary = "Only esports has Polymarket clearly leading; EPL / CBA / KBL roughly even, untested."
+
+# ============================================================ Kalshi categories
+
+[[experiment]]
+id = "kalshi_weather"
+title = "Model forecasts vs Kalshi daily highs"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+variants = 24
+summary = "Pick train -13.3% -> test -23.2% (t -3.0); 0 of 24 positive in test; the market forecasts far better."
+[experiment.rule]
+path = "research/kalshi_weather.py"
+value = "b38256e2"
+
+[[experiment]]
+id = "kalshi_crypto"
+title = "Kalshi BTC / ETH markets vs spot"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-12-01"
+summary = "15M pick test -14.4% (t -3.25); priced off spot within ~1s."
+[experiment.rule]
+path = "research/kalshi_crypto.py"
+value = "d74fa8c0"
+
+[[experiment]]
+id = "kalshi_index"
+title = "Kalshi S&P / Nasdaq markets vs the index"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-11-30"
+summary = "Pick train +12.5% -> test -0.7%; no lag at minute resolution."
+[experiment.rule]
+path = "research/kalshi_index.py"
+value = "2c6571c8"
+
+[[experiment]]
+id = "kalshi_gas"
+title = "Gas price model vs Kalshi's daily ladder"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-12-03"
+variants = 36
+summary = "Pick train +14.6% -> test -16.1%; 1 of 36 positive in test; the market is far more accurate."
+[experiment.rule]
+path = "research/kalshi_gas.py"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+value = "1273296d"
+
+[[experiment]]
+id = "kalshi_longshot"
+title = "Favourite-longshot bias across categories"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-12-01"
+variants = 164
+summary = "Registered 'passes' had zero losing trades; bias ~2c at the tails, smaller than half-spread + fee."
+[experiment.rule]
+path = "research/kalshi_longshot.py"
+since = "fixed"
+value = "765153fc"
+
+[[experiment]]
+id = "kalshi_maker_screen"
+title = "Maker flow by Kalshi category"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-12-03"
+variants = 87
+summary = "Sports 85-98c pick failed on 28 test events; 45 of 87 cells positive in test (chance)."
+[experiment.rule]
+path = "research/kalshi_maker_screen.py"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+value = "d7c14d63"
+
+[[experiment]]
+id = "kalshi_mentions"
+title = "Mention markets vs word base rates"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+verdict_date = "2026-12-02"
+variants = 16
+summary = "0 of 16 positive in train; the market beats base rates. Rare-word NO is a post-hoc lead."
+[experiment.rule]
+path = "research/kalshi_mentions.py"
+since = "fixed"
+value = "624c2383"
+
+[[experiment]]
+id = "kalshi_bracket_sums"
+title = "Buying every leg of a mutually exclusive event"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "price_log"
+verdict_date = "2026-12-01"
+summary = "0 positive reads in 1.6 live hours; weather history positive at 0.07-0.08% of event-hours."
+
+# ============================================================ Original sharp-book project
+
+[[experiment]]
+id = "sharp_book_arb"
+title = "Devigged sharp sportsbook prices vs Kalshi asks (OddsPapi)"
+markets = ["kalshi"]
+status = "stopped"
+evidence = "simulated_fill"
+summary = "Mock simulations only; OddsPapi's free tier covers too few Kalshi matches; no full live hour completed."

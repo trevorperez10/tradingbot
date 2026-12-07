@@ -43,6 +43,7 @@ deploy/pull_db.sh root@HOST                                             # snapsh
 .venv/bin/python mmk_sim.py --db mmk.db                                 # Kalshi-anchored maker test: cells + fixed verdict
 .venv/bin/python polymarket_client.py --games cs2 --closed --days 2     # list Polymarket matches (free)
 .venv/bin/python view_logs.py                                           # report on every run in paper_trades.db
+.venv/bin/python experiments.py [--check]                              # experiment registry: verdicts, evidence, multiple testing; --check verifies rule hashes
 ODDS_API_KEY=... .venv/bin/python odds_client.py --list-sports [--all]  # The Odds API sport keys (free call). It has NO esports (checked Nov 2026)
 ODDSPAPI_API_KEY=... .venv/bin/python oddspapi_client.py                # OddsPapi quota (unmetered)
 ODDSPAPI_API_KEY=... .venv/bin/python oddspapi_client.py --sample cs2   # live Pinnacle esports sample (costs 2 requests)
@@ -112,6 +113,7 @@ Max drawdown is computed on bankroll + cumulative realized P&L in fill order. Mo
 | `pmus_logger.py` / `pmus_score.py` / `pmus_paper.py` / `pmus_quick.py` | Read-only Polymarket US vs global price log (1.5s) with a pass rule fixed before the first row; `PmusDB` (`pmus.db`), scoring, report. No account, no orders | done + tested; on the server since Nov 25 2026 |
 | `shadow.py` | Shadow mode: for each paper signal, the order a live bot would send (Create Order V2, IOC bid), live risk limits, simulated IOC fill on the book at arrival, `shadow_orders` log + settlement. No network code | done + tested; live on the server from Nov 14 2026 |
 | `metrics.py` | Pure pandas: `summarize`, `per_run`, `distribution`, `max_drawdown` | done + tested |
+| `experiments.py` + `experiments.toml` | Registry of every experiment (Dec 4 2026): rule fingerprint, evidence level, variants tried, verdict, what runs on it now; summary with a multiple-testing view | done + tested |
 | `view_logs.py` | Markdown report; `--run`, `--last` filters; `report()` reused by `--seeds` | done + tested |
 
 Data flows one way: clients -> `paper_trader` -> `engine` (pure) -> `database` -> `metrics` -> `view_logs`.
@@ -614,6 +616,14 @@ Forward test of the backtest above, against every ask rather than only the ones 
 
 ## Always-on server (deploy/)
 
+- **Retired Dec 6 2026 (user's decision; the server disk reached 91%, ~3 GB a day):** the Kalshi lag bot (`lagtrader`
+  paper + shadow, and `lagtrader-settle.timer`; real money had stopped Dec 3 with no open positions) and `arb-logger`.
+  `deploy.sh` keeps all three disabled. `lag_trades.db` (13.7 GB) is on the laptop as `archive/lag_trades.db.gz`
+  (sha256 checked against the server's file) and was deleted on the server; `lag_tennis.db` went the same way.
+  The journal is capped at 200 MB (`SystemMaxUse` in journald.conf). Still running: pmus-logger (with the live
+  Polymarket US trader), mm-logger, mmk-logger (kept to its Dec 10 first look, ~2.3 GB a day), the dashboard and the
+  tax-ledger timers. To use the archive: `gunzip -k archive/lag_trades.db.gz` (needs ~14 GB free), then
+  `lag_replay.py --db archive/lag_trades.db`.
 The lag test runs on a small Ubuntu cloud server so it keeps logging with the laptop closed.
 - `deploy/deploy.sh user@host` covers the first install and every code update. It installs python3-venv, sqlite3
   and rsync, creates an unprivileged `bot` user, and rsyncs the code to `/opt/tradingbot` (no `.db`, `.venv`,
@@ -623,7 +633,7 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
   clean stop, so quotes are flushed and the run recorded.
 - `lagtrader-tennis.service` runs the tennis version (`--sport tennis --min-side-fair 0.65 --favourites`) into its
   own `lag_tennis.db`, so the esports test is untouched. Its dashboard tab was removed on Nov 25 2026 (the result it was
-  built on is retracted) and the service was stopped the same day, with the user's OK (`deploy.sh` keeps it disabled; `lag_tennis.db` stays).
+  built on is retracted) and the service was stopped the same day, with the user's OK (`deploy.sh` keeps it disabled). On Dec 6 2026 (user's OK, server disk at 91%) `lag_tennis.db` (5.4 GB) was moved to the laptop as `archive/lag_tennis.db.gz` (729 MB, sha256 of the uncompressed file d3c53ca5...ed25, matching the server's) and deleted on the server.
   The dashboard ignores `*tennis*.db`.
 - `pmus-logger.service` runs `pmus_logger.py` into `/var/lib/tradingbot/pmus.db` (see Polymarket US logger).
 - `lagtrader-settle.timer` runs `lagtrader.py --settle` hourly (both DBs), so the server's fills get their P&L without anyone
@@ -677,7 +687,7 @@ The lag test runs on a small Ubuntu cloud server so it keeps logging with the la
   and to run next to the live bot. Run it as `bot` on the server. The laptop sessions of Nov 9 (d824095a, 42555ffd,
   e72f0a1e) were merged into the server DB this way.
 - `deploy/status.sh user@host`: service state, next settle, last log lines, quotes and fills per run, disk use.
-- `deploy/pull_db.sh user@host` takes a SQLite `.backup` snapshot into `/var/tmp`, gzips it and copies it to
+- `deploy/pull_db.sh user@host` takes a SQLite `VACUUM INTO` snapshot (not `.backup`, which restarts forever on a busy DB) into `/var/tmp`, gzips it and copies it to
   `./lag_trades_server.db`. Then run `lag_replay.py --db lag_trades_server.db`. The dashboard's Lag test tab reads
   whichever local DB has the newest lag quote, so a fresh pull shows up without picking it in the sidebar.
 - Live since Nov 9 2026 on Hetzner Cloud, Nuremberg; **moved to Ashburn, VA on Nov 28 2026** (snapshot + rebuild, same
@@ -964,6 +974,28 @@ still there 1-2 seconds later, and is it worth anything a minute after that? Rea
     to take. The leftover big-gap tail is thin and unstable across halves. A seconds-scale lag can't be ruled out from
     minute data; it would need both venues logged live. US price-history `lp + sp` is always 1 (one price, not an
     ask), so fills at it are assumed, here and in the esports backtests.
+- **Would a faster trader help?** (`research/pmus_latency.py MM_DB PMUS_DB`, measurement fixed in its docstring before
+  running; Dec 4 2026, mm.db snapshot, 1.87 days, 117 matches). The frozen gap rule on the sub-second log: 704 signals a day
+  (9,689 episodes). **Gaps are short and thin:** median episode 0.20s (54% < 0.25s, 76% < 1.5s), median ~1 contract on offer at
+  or under the trader's limit. Fillable share by reaction delay: 100% at 0s, 88% at 0.25s, 69% at 1.5s, 58% at 5s; value left
+  60s later decays from +4.2% (0s) to +3.1% (1.5s) and +1.5% (5s). Fast (0.25s) vs the 1.5s poll model: fillable +33 points,
+  but only **+$5 +/- 5 a day** (left60) at a $5 order, held result +$8 +/- 38. The live trader already reacts in 0.70s
+  median (order round trip 0.06s), so the real gain is smaller. **Not worth building a WebSocket trader for money**; the
+  constraint is size on offer, not speed. Snapshot tip: `.backup` of a busy WAL DB restarts forever; use `VACUUM INTO`.
+- **Who takes the gaps** (`research/pmus_orderflow.py MM_DB PMUS_DB`, questions fixed in its docstring before running, hash
+  3f5081b1; Dec 6 2026, mm.db Dec 2-6, 4.56 days, 96k in-play US taker orders on 314 matches; ~3h to run; report
+  `/var/tmp/pmus_orderflow/report.txt`). Descriptive.
+  - Flow: takers paying **above** global's mid are 81% of US contracts (4.35M, median 8 a order) and lose ~1.5-2c a contract
+    to makers at every horizon. Takers at a frozen-rule gap (>= 4%) are 1.3% of contracts (67k, $37k, median 1 contract)
+    and gain +4.0c (1s) to +4.4c (60s), t 8-20: the gap is real value. Held-to-result on the few settled matches is noise
+    (-25% +/- 22).
+  - Reaction since the gap appeared: bimodal. 23% of gap orders within 0.25s (bots), 31% within 0.5s; 33% after 5s, and those
+    slow ones are half the contracts (bigger orders). Median 1.6s. Fast and slow takers earn about the same markout.
+  - Episodes (18.8k, median 0.26s): 86% start because global moved. 67% end by global moving back (a flickering mid, not a
+    taker), 26% taken, 6% the US maker requoting. Of episodes lasting 1.5s+, 38% are taken.
+  - Crowding: our live fills are 8% of gap orders, 1% of gap contracts. At our order (0.68s median after the gap) someone
+    else had already taken it in 14% (their first take 0.14s in); we filled 48% of those vs 95% otherwise (mean fill 42%).
+    A few fast bots compete, but most gaps are not taken by anyone: size, not competition, is the limit.
 - **Why quick-sell trailed its scoping** (Nov 26 2026, 34 counted matches): scoped +2.4% +/- 3.1 before the sale-price penalties (9 matches), counted
   +0.1% +/- 0.8. US caught up less (+2.5c vs +3.1c in 3 min) and global gave back more (-1.0c vs -0.1c), so the bid minus the price paid (+0.96c) only
   covers the two rebated fees (0.96c); the 1-2c penalties (half the sales) make it -2.8%. The scoped figure was within its noise.
@@ -1284,6 +1316,13 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
   reported but can't pass. Don't change the candidates, the date, the count or the rule after looking; a pass
   still needs the user's OK to go live. Run it on the laptop: `deploy/pull_db.sh root@HOST`, then
   `.venv/bin/python lag_replay.py --db lag_trades_server.db --forward` (expected verdict ~Nov 28).
+  **Verdict (run Dec 4 2026, late; `research/lag_forward_verdict.py DB` cuts at the 150th settled replay match, matches
+  starting up to Nov 26 13:00 UTC, without changing the frozen code): both FAIL.** Live replay -$51.70 (-1.3%, t -0.47).
+  A: removed every-ask buys +46.7% (39 matches, t 0.9), removed replay trades -$60.55, replay +$35.86 vs live: fails check 1.
+  B: removed asks +74.5% (19 matches), replay -$26.91 vs live: fails checks 1 and 3. On all 516 settled matches to Dec 4:
+  same verdicts. Live rules stay as they are. Not actionable: the live replay's own 35-50% trades lost -$274.73 (t -2.88)
+  while every ask on those sides made +18.7%. The server DB is 12.4 GB, more than the free disk, so the script's data
+  was copied with `INSERT ... SELECT` of quotes since Nov 22 21:00 UTC into a TradeDB-created file, not a full snapshot.
   Not tested, leads only: CS2 weakest (every ask -0.1%); fills made while already holding the other team -0.3% vs
   +3.0% (both halves, t < 1 each).
 - **Where the edge goes** (Nov 25 2026; 699 real and ~3,700 paper fills against the raw quotes). The bot signals on
@@ -1401,6 +1440,11 @@ Offline parameter search over `lag_quotes`, instead of extra live bots (they'd s
 
 ## Rules
 
+- **Experiment registry** (`experiments.toml`): add an entry for every new study, with its rule fingerprint once the rule is
+  fixed (`python experiments.py --fingerprint PATH`), variants tried and evidence level. Record verdicts there as well as
+  here. `tests/test_experiments.py` fails when a frozen rule's text changes: a deliberate change goes under that entry's
+  `changes` (date, from, to, reason) with the new hash, never as a silent hash edit. Never pool evidence levels
+  (backtest, simulated fill, price log, paper, shadow, real) in one result.
 - Change the math only together with tests. The randomized invariant test in `tests/test_engine.py` covers hard caps, depth and edge.
 - Order placement lives only in `executor.py`. `DemoTrader` reaches only Kalshi's **demo** exchange (`require_demo`);
   `LiveTrader` reaches only production (`require_live`) and only when built with `real_money=True`, which only
