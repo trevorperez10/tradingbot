@@ -48,7 +48,8 @@ def overview(range: str = Query("30d", pattern="^(today|7d|30d|90d|all)$")) -> J
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"ok": True, "ts": time.time()}
+    """This API process answers. Says nothing about the trading system: that is `health` in /api/overview."""
+    return {"api": "ok", "ts": time.time(), "scope": "api_process_only", "system_health": "/api/overview -> health"}
 
 
 if (DIST / "assets").exists():

@@ -18,6 +18,7 @@ export default function Strategies({ o }: { o: Overview }) {
                 <td className="max-w-[260px] truncate">
                   <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full ${s.running ? "bg-pos" : "bg-line"}`} title={s.running ? "running" : "not running"} />
                   {s.title}
+                  {s.attribution && <div className="text-[10px] text-muted">bot positions by exact order id · excluded: {Object.entries(s.attribution.positions).filter(([k]) => k !== "bot").map(([k, n]) => `${n} ${k}`).join(", ") || "none"}</div>}
                 </td>
                 <td><Badge ev={s.evidence} small /></td>
                 <td className={STATUS[s.status] ?? "text-muted"}>{s.status.replace(/_/g, " ")}</td>

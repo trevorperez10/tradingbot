@@ -24,8 +24,9 @@ export default function Risk({ o }: { o: Overview }) {
         <div><div className="label">Since stage 2</div><div className={`num text-[15px] ${tone(r.stage_pnl)}`}>{usd(r.stage_pnl, true)}</div></div>
       </div>
       <Row label="Daily loss stop" used={dailyLoss} limit={r.daily_limit} text={`${usd(dailyLoss)} of ${usd(r.daily_limit)}`} />
-      <Row label="Final stop (settled − open)" used={Math.max(0, totalUsed)} limit={r.total_limit} text={`room ${usd(r.total_room)} of ${usd(r.total_limit)}`} />
+      <Row label="Final stop (settled − open − unknown)" used={Math.max(0, totalUsed)} limit={r.total_limit} text={`room ${usd(r.total_room)} of ${usd(r.total_limit)}`} />
       <Row label="Open at cost" used={r.open_cost} limit={r.open_limit} text={`${usd(r.open_cost)} of ${usd(r.open_limit)}`} />
+      {r.unknown_orders > 0 && <div className="px-4 text-[11px] text-[#f59e0b]">{r.unknown_orders} order(s) of unknown outcome counted at full size: {usd(r.unknown_cost)}</div>}
       <Row label="Orders today" used={r.orders_today} limit={r.orders_limit} text={`${num(r.orders_today)} of ${num(r.orders_limit)}`} />
       <div className="mt-1 border-t border-line px-4 py-2 text-[11px] text-muted">
         <div>Max drawdown since stage 2: <span className="num text-neg">{usd(r.drawdown)}</span> (peak {usd(r.peak, true)})</div>
