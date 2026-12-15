@@ -1,5 +1,6 @@
 import base64
 import json
+import sqlite3
 
 import pandas as pd
 import pytest
@@ -426,3 +427,65 @@ def test_an_unfilled_first_gap_leaves_the_match_open(tmp_path):
     poll(h, c, 301.5)                                   # the next gap is still the first to fill
     o = h.orders.frame()
     assert list(o.status[:2]) == ["unfilled", "pending"]
+
+
+# -- an order is saved before it is sent (a full disk, Dec 15 2026) --------------------------------------------
+
+FILL = {"id": "o9", "executions": [{"type": "EXECUTION_TYPE_FILL", "lastShares": "9", "lastPx": {"value": "0.50"},
+                                     "commissionNotionalCollected": {"value": "0.16"}}]}
+
+
+def test_an_order_that_cannot_be_saved_is_not_sent(tmp_path, monkeypatch):
+    h, c = live_hook(tmp_path, [(200, FILL)])
+    real = h.orders.insert
+
+    def full(r):
+        if r["mode"] == "live":
+            raise sqlite3.OperationalError("database or disk is full")
+        return real(r)
+    monkeypatch.setattr(h.orders, "insert", full)
+    poll(h, c, 0)
+    assert h.trader.sent == [] and h.orders.frame("live").empty
+
+
+def test_the_order_is_on_disk_and_counted_while_it_is_being_sent(tmp_path, monkeypatch):
+    h, c = live_hook(tmp_path, [])
+    seen = {}
+
+    def create(body, key):
+        o = h.orders.frame("live")
+        seen.update(status=o.status[0], client=o.client_id[0] == key, open=h.orders.open_cost("live", c.t)[0])
+        raise RuntimeError("boom")
+    monkeypatch.setattr(h.trader, "create_order", create)
+    poll(h, c, 0)
+    assert seen["status"] == "pending" and seen["client"] and seen["open"] > 4
+    lv = h.orders.frame("live")
+    assert len(lv) == 1 and lv.status[0] == "error" and h.errors_in_row == 1     # may have reached the exchange
+    assert h.orders.open_cost("live", c.t)[0] == pytest.approx(seen["open"])
+
+
+def test_an_answer_that_cannot_be_saved_pauses_sending_until_it_is(tmp_path, monkeypatch):
+    h, c = live_hook(tmp_path, [(200, FILL)], cooldown_s=0)
+    real = h.orders.update
+    full = lambda oid, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("disk is full")) if "http" in kw else real(oid, **kw)
+    monkeypatch.setattr(h.orders, "update", full)
+    poll(h, c, 0)
+    lv = h.orders.frame("live")
+    assert lv.status[0] == "pending" and h.orders.open_cost("live", c.t)[0] > 4 and len(h.unsaved) == 1
+    LINKS["slug-b"] = {"cid": "c2", "side0": 0, "game": "cs2", "start_ts": 0.0, "tokens": ("x", "y")}
+    try:
+        poll(h, c, 1, cid="c2")
+    finally:
+        del LINKS["slug-b"]
+    assert h.orders.frame("live").block_reason.iloc[-1] == "answer not saved yet" and len(h.trader.sent) == 1
+    monkeypatch.setattr(h.orders, "update", real)
+    h.save_waiting()
+    lv = h.orders.frame("live")
+    assert not h.unsaved and lv.status[0] == "filled" and lv.order_id[0] == "o9" and lv.cost[0] == pytest.approx(4.66)
+
+
+def test_an_unreadable_answer_counts_as_an_error_at_full_size(tmp_path):
+    h, c = live_hook(tmp_path, [(200, {"id": "o1", "executions": [{"type": "EXECUTION_TYPE_FILL", "lastShares": "x"}]})])
+    poll(h, c, 0)
+    lv = h.orders.frame("live")
+    assert lv.status[0] == "error" and lv.order_id[0] == "o1" and h.orders.open_cost("live", c.t)[0] > 4
