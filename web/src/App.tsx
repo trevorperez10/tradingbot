@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useOverview } from "./api";
 import Activity from "./components/Activity";
 import Execution from "./components/Execution";
@@ -12,6 +12,20 @@ import Strategies from "./components/Strategies";
 import { Badge } from "./components/ui";
 import { utc } from "./format";
 import type { Evidence, RangeKey } from "./types";
+import ExperimentsPage from "./pages/Experiments";
+import PaperHoldPage from "./pages/PaperHold";
+import MakerPage from "./pages/Maker";
+
+// Hash routes: #/ overview, #/research experiment table, #/research/pmus_paper_hold strategy detail, #/research/maker maker tests.
+function useRoute() {
+  const [h, setH] = useState(window.location.hash || "#/");
+  useEffect(() => {
+    const f = () => setH(window.location.hash || "#/");
+    window.addEventListener("hashchange", f);
+    return () => window.removeEventListener("hashchange", f);
+  }, []);
+  return h;
+}
 
 const RANGES: { key: RangeKey; label: string }[] = [
   { key: "today", label: "Today" }, { key: "7d", label: "7D" }, { key: "30d", label: "30D" }, { key: "90d", label: "90D" }, { key: "all", label: "All time" },
@@ -22,9 +36,25 @@ export default function App() {
   const [range, setRange] = useState<RangeKey>("30d");
   const [book, setBook] = useState("pmus_real");
   const { data: o, error, loading } = useOverview(range);
+  const route = useRoute();
+  const page = route.startsWith("#/research/pmus_paper_hold") ? "paper" : route.startsWith("#/research/maker") ? "maker" : route.startsWith("#/research") ? "research" : "overview";
+  if (page !== "overview") {
+    return (
+      <div className="flex h-full">
+        <Sidebar health={o?.health} apiError={!!error} route={page} />
+        <main className="flex-1 overflow-y-auto">
+          <header className="sticky top-0 z-10 border-b border-line bg-bg/95 px-6 py-3 backdrop-blur">
+            <div className="text-[11px] text-muted"><a href="#/research" className="hover:text-ink">Research</a>{page === "paper" && " / Polymarket US in-play paper"}{page === "maker" && " / Maker tests"}</div>
+            <h1 className="text-[18px] font-semibold">{page === "paper" ? "Strategy detail" : page === "maker" ? "Resting-order (maker) tests" : "Experiments"}</h1>
+          </header>
+          {page === "paper" ? <PaperHoldPage /> : page === "maker" ? <MakerPage /> : <ExperimentsPage />}
+        </main>
+      </div>
+    );
+  }
   return (
     <div className="flex h-full">
-      <Sidebar health={o?.health} apiError={!!error} />
+      <Sidebar health={o?.health} apiError={!!error} route="overview" />
       <main className="flex-1 overflow-y-auto">
         <header className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-line bg-bg/95 px-6 py-3 backdrop-blur">
           <div>

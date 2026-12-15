@@ -286,7 +286,7 @@ def test_health_stale_heartbeat_or_failed_job_is_degraded(paths):
     h = _health(paths, units)
     assert h["status"] == "degraded" and any("Maker sim" in p for p in h["problems"])
     units = all_units()
-    units["mmk-logger"]["ActiveState"] = "failed"
+    units["mm-logger"]["ActiveState"] = "failed"
     assert _health(paths, units)["status"] == "degraded"
 
 
@@ -310,3 +310,13 @@ def test_a_job_running_now_is_ok_until_it_overruns(paths):
     assert _health(paths, units)["status"] == "healthy"
     units["mm-sim"]["ExecMainStartTimestamp"] = "Mon 2026-12-07 23:00:00 UTC"     # running 4h20m against a 2h gap
     assert _health(paths, units)["status"] == "degraded"
+
+
+def test_low_disk_space_is_a_problem(paths, monkeypatch):
+    from types import SimpleNamespace
+    at = lambda gb: data.disk_component(paths.pmus, NOW, usage=lambda p: SimpleNamespace(total=38e9, used=0, free=gb * 1e9))
+    assert [at(g)["status"] for g in (23, 5.9, 1.9, 0)] == ["ok", "stale", "down", "down"]
+    low = at(1.0)
+    monkeypatch.setattr(data, "disk_component", lambda path, now: low)
+    h = data.health(data.load(paths, NOW), units=all_units(), probe=True)
+    assert h["status"] == "degraded" and "Disk space low: 1.0 GB free" in h["problems"]

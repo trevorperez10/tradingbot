@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from webapi import data
+from webapi import data, research
 
 DIST = Path(__file__).resolve().parents[1] / "web" / "dist"
 CACHE_S = 15.0
@@ -26,10 +26,10 @@ _cache: dict[str, tuple[float, dict]] = {}
 _lock = threading.Lock()
 
 
-def cached(key: str, fn):
+def cached(key: str, fn, ttl: float = CACHE_S):
     with _lock:
         hit = _cache.get(key)
-        if hit and time.time() - hit[0] < CACHE_S:
+        if hit and time.time() - hit[0] < ttl:
             return hit[1]
     val = fn()
     with _lock:
@@ -43,6 +43,27 @@ def overview(range: str = Query("30d", pattern="^(today|7d|30d|90d|all)$")) -> J
         body = cached(f"overview:{range}", lambda: data.overview(data.Paths.from_env(), range))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/research/experiments")
+def research_experiments() -> JSONResponse:
+    body = cached("research:experiments", lambda: research.research_experiments(data.Paths.from_env(), time.time()))
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/research/maker")
+def research_maker() -> JSONResponse:
+    body = cached("research:maker", lambda: research.research_maker(data.Paths.from_env(), time.time()),
+                  ttl=300.0)   # the sims rescore hourly; this read takes a few seconds
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/research/pmus_paper_hold")
+def research_paper_hold() -> JSONResponse:
+    body = cached("research:pmus_paper_hold", lambda: research.research_paper_hold(data.Paths.from_env(), time.time()))
+    if body is None:
+        raise HTTPException(404, "no paper account in the configured database")
     return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
 

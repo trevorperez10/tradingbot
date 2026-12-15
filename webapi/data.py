@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import sqlite3
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -548,10 +550,13 @@ def risk(d: dict, led: dict) -> dict | None:
     }
 
 
-SERVICES = ("pmus-logger", "mm-logger", "mmk-logger", "lagtrader-dashboard", "tradingbot-web")
+SERVICES = ("pmus-logger", "mm-logger", "lagtrader-dashboard", "tradingbot-web")
 # Timer-driven jobs: (unit, label, longest healthy gap between runs in seconds)
-JOBS = (("mm-sim", "Maker sim scoring (hourly)", 2 * 3600), ("mmk-sim", "Kalshi-anchored maker scoring (hourly)", 2 * 3600),
+JOBS = (("mm-sim", "Maker sim scoring (hourly)", 2 * 3600),
         ("pmus-tax-ledger", "Polymarket US tax ledger (daily)", 26 * 3600))
+# Free space on the databases' disk. A full disk stopped the trader and every logger for 6 hours on Dec 15 2026; the logs
+# grow ~0.5 GB a day, so 6 GB is about 12 days' notice.
+DISK_WARN_GB, DISK_LOW_GB = 6.0, 2.0
 REAL_MONEY_ENV = "/etc/tradingbot/pmus.env"
 SYSTEMD_PROPS = "ActiveState,SubState,Result,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,ActiveEnterTimestamp"
 
@@ -589,6 +594,18 @@ def component(group: str, name: str, status: str, last_ts: float | None, now: fl
             "detail": detail, "errors": errors, "last_error": last_error, "required": required}
 
 
+def disk_component(path: str, now: float, usage: Callable = shutil.disk_usage) -> dict:
+    name = "Disk space"
+    try:
+        u = usage(os.path.dirname(os.path.abspath(path)))
+    except OSError:
+        return component("data", name, "unknown", None, now, "can't read the disk's free space")
+    free = u.free / 1e9
+    status = "ok" if free >= DISK_WARN_GB else ("stale" if free >= DISK_LOW_GB else "down")
+    c = component("data", name, status, now, now, f"{free:.1f} GB free of {u.total / 1e9:.0f} GB")
+    return c | {"problem": None if status == "ok" else f"Disk space low: {free:.1f} GB free"}
+
+
 def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) -> dict:
     """Trading-system health, separate from the API's own (`/api/health` only says this process answers).
     Overall: "healthy" only if every required component is ok (or idle); any stale / down -> "degraded"; otherwise, if
@@ -623,6 +640,8 @@ def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) ->
     for key, label in (("mm_conn", "Maker log"), ("mmk_conn", "Kalshi-anchored log")):
         for c in d.get(key) or []:
             comps.append(component("data", f"{label}: {c['feed']} socket", "ok" if c["up"] else "down", float(c["ts"]), now, c.get("note") or None))
+    if probe and d["paths"].pmus:
+        comps.append(disk_component(d["paths"].pmus, now))
     # Strategies: last order / trade per book (informational: no orders is normal when there are no gaps).
     o = d.get("orders", pd.DataFrame())
     for mode, name in (("live", "Real-money trader: last order sent"), ("shadow", "Shadow trader: last order")):
@@ -674,7 +693,7 @@ def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) ->
         overall = "unknown"
     else:
         overall = "healthy" if req else "unknown"
-    problems = [f"{c['name']}: {c['status']}" for c in req if c["status"] not in ("ok", "idle")]
+    problems = [c.get("problem") or f"{c['name']}: {c['status']}" for c in req if c["status"] not in ("ok", "idle")]
     return {"status": overall, "problems": problems, "components": comps, "checked_ts": now,
             "journal": "not readable by the dashboard's user: last errors come from each logger's own status note"}
 

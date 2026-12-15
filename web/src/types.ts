@@ -1,5 +1,5 @@
 // Shapes of /api/overview (webapi/data.py). Any number may be null: no data is shown as "—", never as 0.
-export type Evidence = "real" | "shadow" | "paper" | "simulated_fill" | "price_log" | "historical_backtest";
+export type Evidence = "real" | "shadow" | "paper" | "simulated_fill" | "price_log" | "historical_backtest" | "descriptive";
 export type N = number | null;
 
 export interface Book {

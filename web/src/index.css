@@ -12,3 +12,8 @@ table.t { @apply w-full text-[12px]; }
 table.t th { @apply text-left font-medium text-muted px-3 py-1.5 border-b border-line whitespace-nowrap; }
 table.t td { @apply px-3 py-1.5 border-b border-line/60 whitespace-nowrap; }
 table.t tr:last-child td { @apply border-b-0; }
+/* Shared data tables: the class was used across the app but never styled (no cell padding). */
+.tbl th { @apply px-3 py-2 text-[10px] font-medium uppercase tracking-wide text-muted whitespace-nowrap; }
+.tbl td { @apply px-3 py-1.5; }
+.tbl tbody tr { @apply border-t border-line/60; }
+.tbl tbody tr:hover { @apply bg-panel2/40; }
