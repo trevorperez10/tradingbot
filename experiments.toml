@@ -519,21 +519,38 @@ evidence = "simulated_fill"
 fixed = "2026-12-02"
 variants = 16
 live = "logging"
-summary = "Grid K 1-4c x 4 latencies; looks day 7 / 14 / 21; day 1.7: 1c held +12% +/- 8."
+summary = "Grid K 1-4c x 4 latencies; looks day 7 / 14 / 21. Day 7.9 (Dec 10): picked 3c, test held +4.4% +/- 6.6 (t 0.66), 300s markout +1.8% (t 1.97), $36/day; projected day 21 held t ~1.1, so most likely no PASS by the held bar."
 [experiment.rule]
 path = "mm_sim.py"
 value = "f51337e2"
 
 [[experiment]]
+id = "pmus_maker_forward_markout"
+title = "Global-anchored maker, forward check on 30-min markouts (3c, 0.25s)"
+markets = ["polymarket_us", "polymarket"]
+status = "collecting"
+evidence = "simulated_fill"
+fixed = "2026-12-10"
+variants = 1
+live = "logging"
+summary = "One cell (3c, 0.25s, picked by mm_sim's day-7 procedure on earlier matches), matches starting from 2026-12-10 12:00 UTC only. Primary: 30-min markout t >= 3, halves > 0, 300s markout > 0, calibration term (held - markout) t > -2, $10/day; looks at 150 / 300 matches or day 21."
+notes = "User asked Dec 10 2026 for a faster confirmation of a ~2% edge: held-to-result would need ~12,000 matches. Same simulated fills as mm_sim (same evidence level, never pooled with it); mm_sim's test is unchanged. A PASS only earns a discussion of a tiny real-money pilot; it doesn't test the fill model."
+[experiment.rule]
+path = "mm_forward.py"
+value = "aea26b1d"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
 id = "pmus_maker_kalshi_anchor"
 title = "Resting bids on Polymarket US priced off Kalshi, one- and two-sided (frozen)"
 markets = ["polymarket_us", "kalshi"]
-status = "collecting"
+status = "stopped"
 evidence = "simulated_fill"
 fixed = "2026-12-03"
 variants = 24
-live = "logging"
-summary = "Two grids of K 1-4c x 3 latencies; looks day 7 / 14 / 21; day 0.7: nothing distinguishable from 0."
+summary = "Ended early at day 12.5 (Dec 15, user's decision: its log filled the server disk); no formal verdict. One-sided 3c test held -2.5% (t -1.07), 300s markout -1.3% (t -2.84); two-sided 4c held -0.1% (t -0.10), markout +0.4% (t 1.09)."
 [experiment.rule]
 path = "mmk_sim.py"
 value = "83ad45e1"
@@ -820,3 +837,41 @@ markets = ["kalshi"]
 status = "stopped"
 evidence = "simulated_fill"
 summary = "Mock simulations only; OddsPapi's free tier covers too few Kalshi matches; no full live hour completed."
+
+# ============================================================ Crypto (outside prediction markets)
+
+[[experiment]]
+id = "crypto_funding_carry"
+title = "Crypto funding carry: spot-perp on Binance, cross-venue perp spread vs Hyperliquid"
+markets = ["binance", "hyperliquid"]
+status = "fail"
+evidence = "historical_backtest"
+fixed = "2026-12-08"
+verdict_date = "2026-12-08"
+variants = 4
+summary = "FAIL. Picked H 20% (train +6.2%/yr over T-bills, t 5.6) -> test +0.9%/yr +/- 0.4 (t 2.45), second test half never in (funding under 20% since mid-2025), stress replays lose 3.5-42% of capital (BTC 3.5-9.8%). Always-in: test -0.7%/yr. US retail costs lose in every variant. Cross-venue vs Hyperliquid: churn costs > funding, -14% to -44%/yr."
+notes = "Binance is an evidence venue only (not open to US persons). Coinbase's US perpetual-style futures have no public funding history; a forward log would answer the US question. Question B (cross-venue) is descriptive."
+[experiment.rule]
+path = "research/funding_carry.py"
+value = "63478646"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "insider_buying_survivors"
+title = "Opportunistic insider buying (CMP 2012), 2010-2026, survivors only"
+markets = ["us_equities"]
+status = "descriptive"
+evidence = "historical_backtest"
+fixed = "2026-12-10"
+verdict_date = "2026-12-10"
+variants = 4
+summary = "Fixed reading: INCONCLUSIVE. Test 2018 - Mar 2026 spread opportunistic minus routine +0.62% a month +/- 0.41 (t 1.49, 100 months), halves +0.55 / +0.68%, 2x cost +0.58%; train +0.18% (t 0.5). Opportunistic vs SPY is negative even on survivors (-0.46% a month test, -1.26% at 2x cost). The spread sits in small caps (+1.37%, t 1.85); NYSE-median and up +0.04%. 49% of candidate tickers had no Yahoo data (delisted), so survivors only."
+notes = "Free version chosen by the user Dec 10 2026 instead of buying survivorship-free prices (Sharadar / Norgate). It can't pass or fail; it informs whether that data is worth buying. Design E1 in reports/Small quant trading opportunities.md."
+[experiment.rule]
+path = "research/insider_buying.py"
+value = "0c648719"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"

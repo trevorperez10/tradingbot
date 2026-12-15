@@ -8,6 +8,7 @@ export const EVIDENCE: Record<Evidence, { label: string; color: string; dashed?:
   simulated_fill: { label: "Simulated fills", color: "#2dd4bf" },
   price_log: { label: "Price log", color: "#64748b" },
   historical_backtest: { label: "Backtest", color: "#94a3b8", dashed: true },
+  descriptive: { label: "Descriptive", color: "#6b7280" },
 };
 
 const ok = (x: N | undefined): x is number => x !== null && x !== undefined && Number.isFinite(x);

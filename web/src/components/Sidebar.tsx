@@ -14,7 +14,9 @@ const GROUPS: [string, string][] = [["feed", "Feeds (heartbeat)"], ["data", "Dat
 
 // Trading-system health from /api/overview. "Healthy" needs every required component confirmed ok: a component the API
 // couldn't check is "unknown", never green. The API answering says nothing about the trading system.
-export default function Sidebar({ health, apiError }: { health: Health | undefined; apiError?: boolean }) {
+const LINKS: Record<string, [string, string]> = { Overview: ["#/", "overview"], Strategies: ["#/research", "research"] };
+
+export default function Sidebar({ health, apiError, route = "overview" }: { health: Health | undefined; apiError?: boolean; route?: string }) {
   const st = apiError ? "api" : health?.status ?? "none";
   const head: Record<string, [string, string]> = {
     healthy: ["System healthy", "text-pos"], degraded: ["Needs attention", "text-[#f59e0b]"], unknown: ["Health unknown", "text-muted"],
@@ -32,12 +34,16 @@ export default function Sidebar({ health, apiError }: { health: Health | undefin
       </div>
       <nav className="px-2">
         {NAV.map((n) => {
-          const active = n === "Overview";
-          return (
-            <div key={n} title={active ? undefined : "Not built yet"}
-              className={`mb-0.5 flex items-center gap-2.5 rounded-md px-3 py-2 text-[13px] ${active ? "bg-panel2 text-ink" : "text-muted/60 cursor-not-allowed"}`}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={ICON[n]} /></svg>
-              {n}
+          const link = LINKS[n];
+          const active = link && (link[1] === route || (link[1] === "research" && (route === "paper" || route === "maker")));
+          const icon = <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={ICON[n]} /></svg>;
+          return link ? (
+            <a key={n} href={link[0]} className={`mb-0.5 flex items-center gap-2.5 rounded-md px-3 py-2 text-[13px] ${active ? "bg-panel2 text-ink" : "text-muted hover:text-ink"}`}>
+              {icon}{n === "Strategies" ? "Research" : n}
+            </a>
+          ) : (
+            <div key={n} title="Not built yet" className="mb-0.5 flex cursor-not-allowed items-center gap-2.5 rounded-md px-3 py-2 text-[13px] text-muted/60">
+              {icon}{n}
             </div>
           );
         })}

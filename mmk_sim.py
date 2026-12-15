@@ -53,6 +53,7 @@ import argparse
 import bisect
 import math
 import sqlite3
+import sys
 import time
 
 import pandas as pd
@@ -308,15 +309,26 @@ def update(db: str, now: float | None = None) -> int:
 def stored_cells(db: str, control: bool = False, two_sided: bool = False) -> dict[tuple[float, float], pd.DataFrame]:
     """mk_fills (or mk_fills2, the two-sided variant) per cell: the leader groups or the esports control."""
     table = "mk_fills2" if two_sided else "mk_fills"
+    # Read cell by cell with the group filter in SQL, and share repeated strings: reading the whole table and
+    # filtering in pandas OOM-killed mmk-sim at its 500 MB cap once mk_fills2 reached ~450k rows (Dec 12 2026).
+    groups = ",".join("?" * len(CONTROL))
+    where = f"grp {'IN' if control else 'NOT IN'} ({groups}) AND ROUND(k, 4) = ? AND ROUND(lat, 4) = ?"
+    cols = ",".join(FILL_COLS)
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
     try:
         has = con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone()
-        f = pd.read_sql_query(f"SELECT * FROM {table}", con) if has else pd.DataFrame(columns=FILL_COLS)
+        out = {}
+        for k in K_GRID:
+            for lat in LAT_GRID:
+                f = (pd.read_sql_query(f"SELECT {cols} FROM {table} WHERE {where} ORDER BY rowid", con,
+                                       params=(*sorted(CONTROL), k, lat)) if has else pd.DataFrame(columns=FILL_COLS))
+                for c in ("cid", "slug", "grp", "team"):
+                    if f[c].dtype == object:
+                        f[c] = f[c].map(lambda x: sys.intern(x) if isinstance(x, str) else x)
+                out[(k, lat)] = f.assign(status="settled")
     finally:
         con.close()
-    f = f[f["grp"].isin(CONTROL) == control].assign(status="settled")
-    return {(k, lat): f[(f["k"].round(4) == k) & (f["lat"].round(4) == lat)].reset_index(drop=True)
-            for k in K_GRID for lat in LAT_GRID}
+    return out
 
 
 def verdict(cells: dict[tuple[float, float], pd.DataFrame], start: float, now: float) -> dict:
@@ -354,6 +366,8 @@ def report(db: str, now: float | None = None) -> str:
              "Leader groups (the verdict):", head]
     cells = stored_cells(db)
     lines += [cell_line(k, lat, d) for (k, lat), d in cells.items()]
+    one_sided = verdict_line("verdict (one-sided)", verdict(cells, start, now))
+    del cells  # free before the much larger two-sided table is read
     lines += ["Esports control (global leads there; not in the verdict):", head]
     lines += [cell_line(k, lat, d) for (k, lat), d in stored_cells(db, control=True).items()]
     if by is not None and len(by):
@@ -373,7 +387,7 @@ def report(db: str, now: float | None = None) -> str:
         if rt["contracts"]:
             lines.append(f"  {k * 100:.0f}c  {rt['matched_share'] * 100:.0f}% of {rt['contracts']:.0f}  "
                          f"${rt['matched_pnl']:+.2f} / ${rt['leftover_pnl']:+.2f}")
-    lines.append(verdict_line("verdict (one-sided)", verdict(cells, start, now)))
+    lines.append(one_sided)
     lines.append(verdict_line("verdict (two-sided)", verdict(cells2, start, now)))
     return "\n".join(lines)
 

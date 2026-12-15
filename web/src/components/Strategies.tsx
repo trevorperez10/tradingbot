@@ -17,7 +17,7 @@ export default function Strategies({ o }: { o: Overview }) {
               <tr key={s.id} title={s.summary}>
                 <td className="max-w-[260px] truncate">
                   <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full ${s.running ? "bg-pos" : "bg-line"}`} title={s.running ? "running" : "not running"} />
-                  {s.title}
+                  {s.id === "pmus_paper_hold" || s.id.startsWith("pmus_maker") ? <a href={s.id === "pmus_paper_hold" ? "#/research/pmus_paper_hold" : "#/research/maker"} className="text-[#60a5fa] hover:underline">{s.title}</a> : s.title}
                   {s.attribution && <div className="text-[10px] text-muted">bot positions by exact order id · excluded: {Object.entries(s.attribution.positions).filter(([k]) => k !== "bot").map(([k, n]) => `${n} ${k}`).join(", ") || "none"}</div>}
                 </td>
                 <td><Badge ev={s.evidence} small /></td>

@@ -234,6 +234,44 @@ class PmusTrader:
             data = {"error": (resp.text or "")[:500]}
         return resp.status_code, data if isinstance(data, dict) else {"error": str(data)[:500]}
 
+    # -- resting orders (the maker pilot, mm_live.py; docs.polymarket.us checked Dec 10 2026) -------------------------
+    def _write(self, path: str, body: dict, idempotency_key: str | None = None) -> tuple[int | None, dict]:
+        """One signed POST. Same contract as create_order: (HTTP status or None on a transport error, parsed body),
+        never retried."""
+        headers = {**self.auth.headers("POST", path), "Content-Type": "application/json"}
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        try:
+            resp = self.session.post(self.base_url + path, data=json.dumps(body), headers=headers, timeout=self.timeout)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            return None, {"error": f"{type(exc).__name__}: {exc}"}
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {"error": (resp.text or "")[:500]}
+        return resp.status_code, data if isinstance(data, dict) else {"error": str(data)[:500]}
+
+    def modify_order(self, order_id: str, body: dict) -> tuple[int | None, dict]:
+        """POST /v2/order/{id}/modify: new price / total quantity (filled shares included); the side can't change. The
+        answer is an acknowledgement: the order stream or a lookup confirms the final state."""
+        return self._write(f"/v2/order/{order_id}/modify", body)
+
+    def cancel_order(self, order_id: str, slug: str) -> tuple[int | None, dict]:
+        """POST /v1/order/{id}/cancel (empty body on success)."""
+        return self._write(f"/v1/order/{order_id}/cancel", {"marketSlug": slug})
+
+    def cancel_open(self, slugs: list[str] | tuple[str, ...]) -> tuple[int | None, dict]:
+        """POST /v1/orders/open/cancel for these markets only. An empty list would cancel EVERY open order on the account
+        (the account holder's own included), so it is refused here."""
+        slugs = [s for s in slugs if s]
+        if not slugs:
+            raise ValueError("cancel_open needs at least one market slug (an empty list cancels every open order)")
+        return self._write("/v1/orders/open/cancel", {"slugs": slugs})
+
+    def open_orders(self, slugs: list[str] | tuple[str, ...]) -> list[dict]:
+        """GET /v2/orders/open for these markets (a read)."""
+        return self._read("/v2/orders/open", slugs=list(slugs)).get("orders") or []
+
     def balance(self) -> dict:
         b = (self._read("/v1/account/balances").get("balances") or [{}])[0]
         return {k: b.get(k) for k in ("currentBalance", "buyingPower", "openOrders", "unsettledFunds", "currency")}

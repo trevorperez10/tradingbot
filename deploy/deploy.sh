@@ -43,7 +43,7 @@ ssh "$TARGET" "set -e
     $APP/deploy/tax-ledger.service $APP/deploy/tax-ledger.timer \
     $APP/deploy/pmus-tax-ledger.service $APP/deploy/pmus-tax-ledger.timer $APP/deploy/arb-logger.service \
     $APP/deploy/mm-logger.service $APP/deploy/mm-sim.service $APP/deploy/mm-sim.timer \
-    $APP/deploy/mmk-logger.service $APP/deploy/mmk-sim.service $APP/deploy/mmk-sim.timer /etc/systemd/system/
+    $APP/deploy/mmk-logger.service $APP/deploy/mmk-sim.service $APP/deploy/mmk-sim.timer $APP/deploy/mm-live.service /etc/systemd/system/   # mm-live: installed, never enabled here
   sudo systemctl daemon-reload
   # Kalshi lag bot (lagtrader + its hourly settle) retired Dec 6 2026, user's decision: data archived, keep both off.
   sudo systemctl disable --now lagtrader lagtrader-settle.timer >/dev/null 2>&1 || true
@@ -53,7 +53,8 @@ ssh "$TARGET" "set -e
   sudo systemctl enable pmus-logger >/dev/null
   sudo systemctl restart pmus-logger
   sudo systemctl disable --now arb-logger >/dev/null 2>&1 || true   # arbitrage depth log retired Dec 6 2026 (question answered)
-  if [ -f /etc/tradingbot/pmus.env ]; then sudo systemctl enable mm-logger >/dev/null; sudo systemctl restart mm-logger; sudo systemctl enable --now mm-sim.timer >/dev/null; sudo systemctl enable mmk-logger >/dev/null; sudo systemctl restart mmk-logger; sudo systemctl enable --now mmk-sim.timer >/dev/null; fi   # resting-order test logs (need the US key)
+  if [ -f /etc/tradingbot/pmus.env ]; then sudo systemctl enable mm-logger >/dev/null; sudo systemctl restart mm-logger; sudo systemctl enable --now mm-sim.timer >/dev/null; fi   # resting-order test log (needs the US key)
+  sudo systemctl disable --now mmk-logger mmk-sim.timer >/dev/null 2>&1 || true   # Kalshi-anchored maker test ended early Dec 15 2026, user's decision: its log filled the disk
   sudo systemctl enable lagtrader-dashboard >/dev/null
   sudo systemctl restart lagtrader-dashboard
   if [ -f $APP/web/dist/index.html ]; then sudo systemctl enable tradingbot-web >/dev/null; sudo systemctl restart tradingbot-web; fi   # web dashboard (build web/ on the laptop first)

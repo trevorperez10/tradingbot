@@ -186,6 +186,7 @@ class PmusTraderHook:
         self.pending: list[tuple[int, float, float]] = []      # (shadow order id, sent ts, limit cost) awaiting the next poll
         self.errors_in_row, self.halted = 0, None
         self.paused: dict[str, float] = {}
+        self.unsaved: dict[int, dict] = {}                     # order row -> the exchange's answer, when it couldn't be written
         self.settle_every_s, self._settled = settle_every_s, -1e18
         self.resolve_every_s, self._resolved = 30.0, -1e18
         self.balance_every_s, self._balance_ts, self.balance = 300.0, -1e18, None   # live Kelly equity: cash on the exchange
@@ -194,6 +195,7 @@ class PmusTraderHook:
     # -- the hook --------------------------------------------------------------------------------
     def __call__(self, rows: list[tuple], links: dict[str, dict]) -> None:
         now = self.wall()
+        self.save_waiting()
         by_cid = {m["cid"]: (s, m) for s, m in links.items()}
         self._fill_pending(rows, by_cid, now)
         for ts, _, cid, live, b, a, gb, ga in rows:
@@ -288,6 +290,8 @@ class PmusTraderHook:
                 return f"halted: {self.halted}"
             if os.path.exists(L_.stop_file):
                 return "stop file"
+            if self.unsaved:
+                return "answer not saved yet"
             if self.paused.get(cid, -1e18) > now:
                 return "market paused"
             if now >= L_.rebate_until:
@@ -351,31 +355,64 @@ class PmusTraderHook:
 
     # -- real money ------------------------------------------------------------------------------
     def _send(self, row: dict, body: dict) -> None:
+        """Save the order, send it, then save the answer. Saved first as `pending`, which every limit counts at full size:
+        if that write fails (a full disk, Dec 15 2026) nothing is sent, and if the process dies or the answer can't be
+        saved, the order still counts. A `pending` row without an order id means "sent, outcome not recorded"."""
         cid = f"pmus-{uuid.uuid4().hex[:16]}"
+        try:
+            oid = self.orders.insert({**row, "status": "pending", "client_id": cid})
+        except sqlite3.Error as exc:
+            log.error("Polymarket US order NOT sent: it couldn't be saved first (%s)", exc)
+            return
         t0 = time.time()
-        http, data = self.trader.create_order(body, cid)
-        ms = (time.time() - t0) * 1000
-        rec = {**row, "client_id": cid, "http": http, "latency_ms": round(ms, 1), "response": data}
-        if http == 200 and not data.get("pending"):
-            from executor import pmus_fills
-            f = pmus_fills(data)
-            own = None if f["yes_px"] is None else (f["yes_px"] if row["us_side"] == 0 else 1 - f["yes_px"])
-            st = "filled" if f["filled"] > 0 else "unfilled"
-            self.orders.insert({**rec, "status": st, "order_id": data.get("id"), "fill_qty": f["filled"], "fill_px": own,
-                                "fee": round(f["fee"], 4), "cost": round(f["filled"] * (own or 0) + f["fee"], 4) if f["filled"] else 0.0})
-            self.errors_in_row = 0
-        elif http == 200:
-            self.orders.insert({**rec, "status": "pending", "order_id": data.get("id")})   # reconcile by id
-            self.errors_in_row = 0
-        elif http is not None and 400 <= http < 500:
-            self.orders.insert({**rec, "status": "rejected"})
+        try:
+            http, data = self.trader.create_order(body, cid)
+        except Exception as exc:                      # whatever went wrong, the order may have reached the exchange
+            http, data = None, {"error": f"{type(exc).__name__}: {exc}"}
+        rec = {"http": http, "latency_ms": round((time.time() - t0) * 1000, 1), "response": data, "order_id": data.get("id")}
+        if http is not None and 400 <= http < 500:
+            self._save_answer(oid, {**rec, "status": "rejected"})
             self.paused[row["cid"]] = self.wall() + self.limits.market_pause_s   # nothing was placed; don't trip the breaker
-        else:
-            self.orders.insert({**rec, "status": "error"})
-            self.errors_in_row += 1
-            if self.errors_in_row >= self.limits.max_consecutive_errors:
-                self.halted = f"{self.errors_in_row} failed sends in a row (last: HTTP {http})"
-                log.error("Polymarket US live sending halted: %s", self.halted)
+            return
+        if http == 200:
+            try:
+                ans = {"status": "pending"} if data.get("pending") else self._fill_of(data, row["us_side"])   # pending: looked up by id
+            except Exception as exc:
+                log.error("Polymarket US order %s: unreadable answer (%s)", data.get("id"), exc)
+            else:
+                self._save_answer(oid, {**rec, **ans})
+                self.errors_in_row = 0
+                return
+        self._save_answer(oid, {**rec, "status": "error"})
+        self.errors_in_row += 1
+        if self.errors_in_row >= self.limits.max_consecutive_errors:
+            self.halted = f"{self.errors_in_row} failed sends in a row (last: HTTP {http})"
+            log.error("Polymarket US live sending halted: %s", self.halted)
+
+    @staticmethod
+    def _fill_of(data: dict, us_side: int) -> dict:
+        from executor import pmus_fills
+        f = pmus_fills(data)
+        own = None if f["yes_px"] is None else (f["yes_px"] if us_side == 0 else 1 - f["yes_px"])
+        return {"status": "filled" if f["filled"] > 0 else "unfilled", "fill_qty": f["filled"], "fill_px": own, "fee": round(f["fee"], 4),
+                "cost": round(f["filled"] * (own or 0) + f["fee"], 4) if f["filled"] else 0.0}
+
+    def _save_answer(self, oid: int, rec: dict) -> None:
+        """Record an answer, or keep it and retry at every poll; nothing more is sent while one is waiting."""
+        try:
+            self.orders.update(oid, **rec)
+        except sqlite3.Error as exc:
+            self.unsaved[oid] = rec
+            log.error("Polymarket US answer not saved (%s); live sending paused until it is. order row %d: %s", exc, oid, json.dumps(rec))
+
+    def save_waiting(self) -> None:
+        for oid, rec in list(self.unsaved.items()):
+            try:
+                self.orders.update(oid, **rec)
+            except sqlite3.Error:
+                return
+            del self.unsaved[oid]
+            log.warning("Polymarket US answer for order row %d saved late", oid)
 
     def resolve_pending(self) -> int:
         """Look up live orders the exchange accepted without a final answer (`pending`, with an order id) and record their

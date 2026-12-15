@@ -27,6 +27,7 @@ ssh "$TARGET" "set -e
     SELECT datetime(created_ts, 'unixepoch') AS utc, ticker, error FROM live_orders WHERE status != 'accepted'
            ORDER BY created_ts DESC LIMIT 5;\" 2>/dev/null || true
   echo; echo \"POLYMARKET US REAL MONEY: \$( [ -f /etc/tradingbot/pmus.env ] && echo ON || echo off )\$( [ -f /var/lib/tradingbot/PMUS_STOP ] && echo ', PMUS_STOP file present' )\"
+  echo \"MAKER PILOT: service \$(systemctl is-active mm-live 2>/dev/null), real money \$( [ -f /etc/tradingbot/mm-live.env ] && echo ON || echo off )\$( [ -f /var/lib/tradingbot/MM_STOP ] && echo ', MM_STOP file present' )\"
   echo; echo 'POLYMARKET US LOG'; [ -f /var/lib/tradingbot/pmus.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python pmus_trader.py --report --db /var/lib/tradingbot/pmus.db) || echo 'not started'
   echo; echo 'RESTING-ORDER (MAKER) TEST LOG'; [ -f /var/lib/tradingbot/mm.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python mm_logger.py --report --db /var/lib/tradingbot/mm.db) || echo 'not started'
   echo; echo 'KALSHI-ANCHORED MAKER TEST'; [ -f /var/lib/tradingbot/mmk.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python mmk_logger.py --report --db /var/lib/tradingbot/mmk.db && sudo -u bot .venv/bin/python mmk_sim.py --db /var/lib/tradingbot/mmk.db | tail -2) || echo 'not started'

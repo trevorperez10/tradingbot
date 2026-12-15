@@ -1,0 +1,28 @@
+[Unit]
+Description=Maker pilot on Polymarket US (mm_live.py): SHADOW unless /etc/tradingbot/mm-live.env turns real money on
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tradingbot
+# The Polymarket US key (pmus.env) signs the market and private socket handshakes; in shadow nothing is sent. Real money
+# only when deploy/enable_mm_live.sh has written MM_FLAG=--real-money to mm-live.env (the user's decision).
+# Not enabled by deploy.sh: start it by hand (systemctl enable --now mm-live) once the user wants the shadow run.
+# Halt at once without a restart: touch /var/lib/tradingbot/MM_STOP (every resting order of ours is pulled).
+EnvironmentFile=/etc/tradingbot/pmus.env
+EnvironmentFile=-/etc/tradingbot/mm-live.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u mm_live.py --seconds 86400 --db /var/lib/tradingbot/mm_live.db --pmus-db /var/lib/tradingbot/pmus.db $MM_FLAG
+Restart=always
+RestartSec=30
+# SIGTERM -> mm_live cancels each of its resting orders by id before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+MemoryMax=300M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
