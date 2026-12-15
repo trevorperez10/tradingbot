@@ -108,10 +108,14 @@ def test_only_executor_can_place_orders_and_only_on_demo():
     pm_init = src[src.index("class PmusTrader"):src.index("def _read")]
     assert "if real_money is not True" in pm_init and "require_pmus(PMUS_BASE)" in pm_init
     pm_builders = sorted(p.name for p in ROOT.glob("*.py") if "PmusTrader(" in p.read_text())
-    assert pm_builders == ["executor.py", "pmus_trader.py"]
+    assert pm_builders == ["executor.py", "mm_live.py", "pmus_trader.py"]
     pt = (ROOT / "pmus_trader.py").read_text()
     i = pt.index("PmusTrader(pmus_auth_from_env()")
     assert "if args.real_money:" in pt[i - 200:i] and "api.polymarket.us" not in pt
+    # The maker pilot (Dec 10 2026): same gate, and it never cancels by market (that would hit the user's own orders).
+    ml = (ROOT / "mm_live.py").read_text()
+    i = ml.index("PmusTrader(pmus_auth_from_env()")
+    assert "if a.real_money:" in ml[i - 200:i] and "/orders/open/cancel" not in ml and ".post(" not in ml
     for name in ("pmus_logger.py", "pmus_score.py", "pmus_paper.py", "pmus_quick.py", "pmus_cut.py", "polymarket_us.py"):
         assert "PmusTrader" not in (ROOT / name).read_text() and "/v2/orders" not in (ROOT / name).read_text()
 
