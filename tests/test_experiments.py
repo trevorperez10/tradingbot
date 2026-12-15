@@ -55,6 +55,9 @@ def test_hashes_recorded_when_rules_were_fixed_are_reproduced():
     assert X.fingerprint("research/pmus_soccer.py", scope="file") == "35421e6f"
     assert X.fingerprint("research/pmus_maker_sim.py", scope="doc_clean", algo="sha1") == "c6add367"
     assert X.fingerprint("research/kalshi_mentions.py") == "624c2383"
+    assert X.fingerprint("research/funding_carry.py", start="RULE (fixed", end="END RULE") == "63478646"
+    assert X.fingerprint("research/insider_buying.py", start="RULE (fixed", end="END RULE") == "0c648719"
+    assert X.fingerprint("mm_forward.py", start="RULE (fixed", end="END RULE") == "aea26b1d"
 
 
 def test_a_changed_rule_is_caught(tmp_path):

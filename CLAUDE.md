@@ -41,6 +41,9 @@ deploy/pull_db.sh root@HOST                                             # snapsh
 .venv/bin/python pmus_logger.py --report --db pmus.db                   # progress against the fixed rule
 .venv/bin/python mm_logger.py --report --db mm.db                       # sub-second maker-test log (server: mm-logger)
 .venv/bin/python mm_sim.py --db mm.db --pmus-db pmus.db                 # resting-order test: cell table + fixed verdict
+.venv/bin/python mm_forward.py --db mm.db --pmus-db pmus.db             # maker forward check on 30-min markouts (read-only)
+.venv/bin/python mm_live.py --db mm_live.db --pmus-db pmus.db           # maker pilot, SHADOW (server: mm-live.service, installed, not enabled)
+.venv/bin/python mm_live.py --db mm_live.db --report                    # maker pilot: actions, request rate, fills, P&L by mode
 .venv/bin/python mmk_logger.py --report --db mmk.db                     # Kalshi-anchored maker log (server: mmk-logger)
 .venv/bin/python mmk_sim.py --db mmk.db                                 # Kalshi-anchored maker test: cells + fixed verdict
 .venv/bin/python polymarket_client.py --games cs2 --closed --days 2     # list Polymarket matches (free)
@@ -248,6 +251,25 @@ A second, faster dashboard beside Streamlit. Only the Overview page exists so fa
   green. `/api/health` only says the API process answers. The journal isn't readable by `bot`, so no journal errors.
 - Kalshi book: `kalshi_attribution.py` positions with class `bot` (`TB_KALSHI_ATTRIBUTION`, server
   `/var/lib/tradingbot/tax-attribution/attribution_positions.csv`); mixed / unknown / manual are counted and excluded.
+
+- **Research pages** (Dec 7 2026; `webapi/research.py`, `web/src/pages/`): `#/research` lists every registry entry by
+  evidence level (status and why, live sample and result only for books the dashboard reads, rule fingerprint and whether it
+  still matches, variants, multiple-testing bar). `#/research/pmus_paper_hold` is the in-play paper account in depth. Every
+  headline number comes from `pmus_paper.stats / halves / verdict` (the frozen code); the verdict clock starts at the
+  logger's first quote row. Breakdowns (price, edge, game, week) and sensitivities are labelled descriptive, never tests.
+  Execution evidence (audit Dec 7, 412 settled matches): a paper fill is the next poll (~1.5s) still showing the ask
+  (68% of signals); its size is from a CDN-cached `/book` read, median 16.5s old (p90 29s), 6% fallback (3 contracts).
+  The only observed fills are real orders on the same signal (±10s, same team): 209 trades, 90% got a fill, 72% of
+  contracts, same price, but asking ~4 contracts vs the paper's ~12. Result then: +$154, +1.45% ± 2.89% (t 0.5);
+  full fee -0.75%, 1c worse -0.5%: the edge, if any, is smaller than the execution and fee uncertainty.
+  `#/research/maker` (`/api/research/maker`, 5-min cache, ~5s a read on the server): both maker tests (global- and
+  Kalshi-anchored, one- and two-sided) from the stored `mm_fills` / `mk_fills` / `mk_fills2`, with `mm_sim.cell_stats` /
+  `mm_sim.verdict` themselves. Before the first look it also shows the frozen procedure run as if the look were today,
+  labelled "Preview, not a verdict", and t × √(21 / days) labelled as a projection. Round trips use a vectorised copy of
+  `mmk_sim.round_trips` (tests check they agree; the original took ~13s).
+  Fills are summed in SQL first (`research.fills_sql`: one row per match / K / LAT / team / which markouts exist, plus a
+  zero row carrying each group's last fill time for $/day): loading every row OOM-killed the web service at its 400 MB cap
+  once `mk_fills2` reached 333k rows (Dec 10 2026). Tests check every cell, the verdict and $/day equal the frozen code on raw rows.
 
 ## Kalshi bot / manual attribution (kalshi_attribution.py; Dec 7 2026)
 
@@ -1126,7 +1148,61 @@ history has sub-second books or US trades with their side, so this is a forward 
   Each update also replaces `mm_pending` (fills so far on linked matches still waiting for a result, with a 60s markout on
   fills at least 60s old): shown on the tab as "Waiting for results", informational only, never in the verdict.
 
-## Kalshi-anchored maker test (mmk_logger.py, mmk_sim.py; since Dec 3 2026)
+- **Forward markout check (`mm_forward.py`, rule FIXED Dec 10 2026 ~05:45 UTC, hash aea26b1d; user's request).** At day 7.9
+  the frozen test's pick (3c) showed test held +4.4% +/- 6.6 (t 0.66) and 300s markout +1.8% (t 1.97): the held bar
+  (t 2.5) needs ~12,000 matches at a 2% edge, so mm_sim will most likely end without a PASS whatever the edge. Held P&L =
+  markout + (result - later price), and the second term averages 0 if global is calibrated, so this check makes the
+  30-min markout primary. One cell (3c, 0.25s, chosen by mm_sim on earlier matches), only matches starting from
+  2026-12-10 12:00 UTC, mm_sim.simulate unchanged. Mark = global mid with spread <= 4c (no 5-95% bound); after the log
+  ends, the last mark. PASS: 30-min markout t >= 3, both halves > 0, 300s markout > 0, calibration term R = held - M30
+  t > -2, $10/day; FAIL: markout upper bound < 0, R t <= -2, or no PASS at the last look (150 / 300 matches, or day 21).
+  ~45 matches a day get a 3c fill, so 300 matches is ~1 week. Read-only CLI, on the server since Dec 10 (no timer; run it by
+  hand). It loads one match at a time (~270 MB peak): loading them all at once ran the 2 GB server out of memory (Dec 12).
+  It doesn't test the fill model; a PASS only earns a discussion of a tiny live pilot.
+
+- **Maker pilot infrastructure (`mm_live.py`, built Dec 10-11 2026 at the user's request; shadow only, never enabled).** The
+  same quoting rule as mm_sim at mm_forward's cell (3c, every global change, pulled when the fair goes invalid, one team
+  per match after a fill), run live: mm_logger's two market sockets (parsers reused, nothing written to mm.db) drive a pure
+  `Engine` (`target` / `evaluate` / `done` / `fill`), and the runner sends through `executor.PmusTrader` only with
+  `--real-money`. Shadow sends nothing and fills on mm_sim's queue model (a test checks it gives mm_sim's own fills).
+  - Polymarket US resting orders (docs read Dec 10 2026): `POST /v2/orders` with `post_only: true` (400
+    `POST_ONLY_WOULD_CROSS` if it would take) and `TIME_IN_FORCE_GOOD_TILL_DATE` + `expiration_time_ms`; `POST
+    /v2/order/{id}/modify` (price, **total** quantity incl. filled, `good_till_time_ms`; side can't change); `POST
+    /v1/order/{id}/cancel`; `GET /v2/orders/open?slugs=`; `POST /v1/orders/open/cancel` with an **empty list cancels every
+    open order on the account**, so `executor.PmusTrader.cancel_open` refuses one and mm_live never calls it. Private
+    stream `wss://api.polymarket.us/v1/ws/private` (`SUBSCRIPTION_TYPE_ORDER`, <= 100 markets); 25 requests/s per IP shared
+    across endpoints; makers pay no fee and get no rebate below $10M maker volume. New executor methods: `modify_order`,
+    `cancel_order`, `cancel_open`, `open_orders` (tested; **not yet on the server**: deploy.sh before enabling).
+  - Request rate (last 24h of mm.db, 3c rule, every side): mean 0.9 a second, but busy seconds reach 36-79, 5s windows 40/s.
+    So `MmLimits` has a place/move budget (8/s, burst 10) and a separate pull budget (12/s); a move without budget becomes a
+    pull, never a stale quote. `max_sides` (6) keeps a pilot to a fraction of that.
+  - `MmLimits` defaults are a proposal, not a decision: 5 contracts a quote, 10 a team, 6 sides at once, $50 open (filled at
+    cost + resting), $15 daily loss, $40 total (open counts; settled past it stops for good, persisted in `ml_meta`), feeds
+    quiet 20s = down (pull everything), 3 failed sends halt, 4xx pauses that side 5s, stop file `/var/lib/tradingbot/MM_STOP`.
+    Matches where the taker trader holds a live position are skipped (`taker_cids`, pmus.db read-only); the taker doesn't
+    know about the maker, so running both can net positions on one market: run the pilot after the taker stops (Jan 1)
+    or accept that.
+  - Safety: every order expires 10 min after it was placed or moved (a dead bot's quotes lapse); on stop / SIGTERM / halt
+    each of OUR orders is cancelled by id; at a live start, open orders on our markets whose ids are in `ml_actions` are
+    cancelled; a place with no answer (timeout / 5xx / no id) is looked for among open orders (same side, price, size, not
+    known) for 10 min and cancelled. Live fills: the private stream (deduped by trade id) and a lookup of each resting order
+    every 15s (`cumQuantity` is the truth). Settled from Polymarket US's settlement price. `mm_live.db`: `ml_actions`,
+    `ml_fills`, `ml_meta`, `ml_status`.
+  - Server: `deploy/mm-live.service` (installed by deploy.sh, **not enabled**; shadow unless `/etc/tradingbot/mm-live.env`
+    has `MM_FLAG=--real-money`), `deploy/enable_mm_live.sh root@HOST` (type REAL MONEY, runs the read-only `--probe`, writes
+    the env file, starts the unit) / `deploy/disable_mm_live.sh`; `status.sh` prints a MAKER PILOT line.
+  - Checked Dec 11 2026 on the server (copied mm_live.py only): a 3-min shadow run linked 13 matches, both feeds up, 5
+    places, 0 errors; the probe connected to the private stream but got no message in 20s (no orders on the account), so
+    the stream's message shape is unverified and the 15s lookups are what live fills rely on. Not yet seen live: modify's
+    answer (same or new order id), GTD expiry behaviour, real queue position.
+
+## Kalshi-anchored maker test (mmk_logger.py, mmk_sim.py; Dec 3 - 15 2026, ended early)
+
+**Ended early at day 12.5 (Dec 15 2026, user's decision), no formal verdict.** `mmk.db` reached 24.7 GB (~2.3 GB a day) and
+filled the server disk at 13:15 UTC: the trader, paper accounts and every logger stopped for hours. Last reading, test half:
+one-sided 3c held -2.5% (t -1.07), 300s markout -1.3% (t -2.84); two-sided 4c held -0.1% (t -0.10), markout +0.4% (t 1.09).
+`deploy.sh` keeps `mmk-logger` and `mmk-sim.timer` disabled. On the laptop: `archive/mmk.db.gz` + `archive/mmk.db-wal` (keep
+the WAL beside the unpacked `mmk.db`) and `archive/mmk_results.db` (links, results, fills, scored, conn; `mmk_sim.py --db` reads it).
 
 The maker test above prices US bids off global Polymarket, which leads only in esports. Everywhere else Kalshi leads
 Polymarket US (leader/follower screen: US does ~96% of the closing in non-sports, follows Kalshi in tennis, and quotes US
@@ -1161,7 +1237,9 @@ sports off Kalshi within the minute), so this runs the same test with Kalshi as 
   (fair, fill engine logic, grid, pass bar, looks) as above; fills in `mk_fills2`, its own verdict. `round_trips()` reports
   the share of contracts paired and the paired vs leftover P&L (descriptive).
 - `mmk-sim.timer` (hourly at :35) runs `mmk_sim.py --update`: results, then each settled US market scored once for the
-  whole grid into `mk_fills` and `mk_fills2`. Dashboard: Maker test tab, second section (`DASHBOARD_MMK_DB`) with a two-sided table, and an Overview row for each version.
+  whole grid into `mk_fills` and `mk_fills2`. `stored_cells` reads each cell from SQL (group filter in SQL, repeated strings shared): reading
+  the whole table OOM-killed the job at its 500 MB cap every hour from about Dec 9 to Dec 12 (mk_fills2 ~450k rows); the
+  report now peaks ~250 MB. Dashboard: Maker test tab, second section (`DASHBOARD_MMK_DB`) with a two-sided table, and an Overview row for each version.
   `deploy.sh` installs both units when `pmus.env` exists; `status.sh` prints the log report and verdict line.
 
 ## Polymarket US trader (pmus_trader.py; shadow since Nov 27 2026)
@@ -1200,6 +1278,12 @@ money on Polymarket US needs the user's own decision** (and their KYC'd account 
   base64 of 32/64 bytes, asks to type REAL MONEY and the Key ID, installs `/etc/tradingbot/pmus-live.key` + `pmus.env`
   root:bot 0640, runs `executor.py pmus-check` and removes both if it fails, restarts the service) /
   `deploy/disable_pmus.sh`. Halt without a restart: `touch /var/lib/tradingbot/PMUS_STOP`.
+  - **Orders are saved before they are sent (Dec 15 2026, after a full disk stopped everything for 6 hours).** `_send` first
+    inserts the row as `pending` (counted at full size by every limit for 24h); if that write fails nothing is sent. An
+    answer that can't be written is kept in memory and in the journal, retried every poll, and blocks live sending
+    ("answer not saved yet") until saved. `pending` with no order id = sent, outcome not recorded: check `pmus-reconcile`.
+    `mm_live.py` still records orders after sending them: fix that before ever enabling its real-money mode.
+  - The dashboard's health shows "Disk space" (warns under 6 GB free, down under 2 GB; the logs grow ~0.5 GB a day).
   - Order lookup is `GET /v2/order/{id}` (**singular**; the plural path was a bug until Nov 28). It has no executions:
     fills come from `cumQuantity`, `avgPx`, `commissionNotionalTotalCollected` once `state` is FILLED / CANCELED /
     EXPIRED / REJECTED (`executor.pmus_order_fill`). Live orders answered `pending` are looked up every 30s
@@ -1818,3 +1902,58 @@ the module ran on any data; reads only data on disk; report `report.txt` + `rows
     the spread and fee.
   - Tennis, global vs PM US: US follows (61% +/- 12%, only +0.39c); the trade backtest already failed (+0.5%, t 0.8).
   - Esports, Kalshi vs PM US: Kalshi "follows" at 52% +/- 7%: both follow global; no usable leader between them.
+
+## Crypto funding carry (research only; Dec 8 2026)
+
+First study outside prediction markets. Can hedged spot / perpetual positions on BTC, ETH and SOL earn more than T-bills
+after fees, slippage, basis moves, capital tied up and forced exits? **FAIL** by the rule fixed in
+`research/funding_carry.py` (fingerprint 63478646, before any history was fetched). `research/funding_fetch.py OUT` then
+`research/funding_carry.py run OUT`; data and `report.txt` in `/var/tmp/funding` (850 MB).
+- Access from US IPs (laptop and server): Binance's API 451s and Bybit's 403s, but `data.binance.vision` (funding archive,
+  1-minute spot / perp klines) works; Hyperliquid, Kraken Futures (~1 year), OKX (~3 months) and FRED work. Coinbase's US
+  perpetual-style futures (`BIP` / `ETP` / `SLP-20DEC30-CDE`, hourly funding, 0.01 BTC / 0.1 ETH / 5 SOL a contract) show
+  only the current rate (product list) and candles from Jul 18 2025: no public funding history, so the US question needs a
+  forward log. Binance spot klines switched to microsecond times on 2025-01-01; a month not yet published as a monthly
+  file is read from its daily files. Coinbase's fee pages refuse automated reads; third parties report a US entry tier of
+  0.50% / 0.90% (maker / taker) after Sep 16 2026 (unverified).
+- Test (S1 costs: spot 0.10%, perp 0.05%, 2 / 5 bp slippage; capital = spot + 3x margin; daily resets, 1m liquidation
+  check): H 0 / 10 / 20 / 30% trailing-24h funding to enter. Picked H 20% (train 2020-23 +6.2%/yr over T-bills, t 5.6)
+  -> test 2024 - Nov 2026 +0.9%/yr +/- 0.4 (t 2.45, CI +0.2 to +1.7): all of it in 2024; funding never reached 20% from
+  about mid-2025, so the second half is 0. Always-in: train +3.5% -> test -0.7%/yr. By year (picked): 2020 +7.8%,
+  2021 +16.4%, 2023 +0.2%, 2024 +2.7%, 2022 / 2025 / 2026 never in.
+- Stress replays (60-min perp outage at each window's biggest 1m move, exit at the worst prices): BTC -3.5% to -9.8% of
+  capital, ETH up to -42% and SOL up to -32% (2021-05-19, measured from a crash-wick minute that recovered 40-65% within the
+  hour, which exaggerates). One outage on a crash day costs years of carry.
+- US retail costs (S2, unverified fees) lose in every variant (-1% to -22%/yr on test).
+- Cross-venue (Binance vs Hyperliquid perps, descriptive): the trailing-24h spread crosses the 10% / 5% thresholds ~45 times
+  a year; funding earned ~34% of capital over 3.5 years vs ~64% in round-trip costs: -14% (BTC) to -44%/yr (SOL).
+- Reading: the funding premium was real in 2020-21 and has mostly gone (crowded by funds and products like Ethena). What's
+  left is under 1%/yr over T-bills, smaller than the cost of one bad outage. Not worth building.
+
+## Insider buying (research only; Dec 10 2026)
+
+Do opportunistic insider purchases (Cohen, Malloy and Pomorski 2012: insiders who traded in each of the 3 prior years
+but not in the same calendar month each year) beat routine ones over the next month? **Inconclusive, and descriptive
+only** (survivors only, so it can't pass or fail). `research/insider_fetch.py OUT [--only sec|shares|french|tbill|prices]`
+then `research/insider_buying.py run OUT` (rule in its docstring, hash 0c648719, fixed before any price was fetched;
+data, `report.txt` and `positions.parquet` in `/var/tmp/insider`). Design E1 of `reports/Small quant trading opportunities.md`.
+- Data (all free): SEC Insider Transactions Data Sets (79 quarters 2006q3 - 2026q1, 4.25M filings; SEC refuses a
+  User-Agent without a name and email: `insider_fetch.Sec` reads it from `SEC_CONTACT`, set by the user, never in code),
+  XBRL frames `dei:EntityCommonStockSharesOutstanding` (306k values) for market cap, Kenneth French NYSE ME breakpoints,
+  Yahoo chart v8 daily prices (split-adjusted; un-adjusted with its split events). **Yahoo has no delisted companies:
+  2,944 of 6,049 candidate tickers (49%) were missing**, so every stock is a survivor. SEC published only through
+  2026q1, so events end in March 2026. Filing tickers are messy (`(CALX)`, `ABC, ABCD`): `norm_ticker` cleans them and the
+  identity check (filing price vs Yahoo's un-adjusted close within 15% on 60%+ of filings) decides; it dropped 1,005 of
+  3,197 issuer-ticker pairs, many with a median ratio of 1.00 (noisy filing prices), which only shrinks the sample.
+- Test (Form 4 P by classified insiders, entry at the open after the filing date, 21 sessions, $5+, NYSE p20+ market cap,
+  20 / 50 bp a side for big / small, monthly sums of (portfolio - SPY); train 2010-17, test 2018 - Mar 2026):
+  - **Spread opportunistic - routine, test: +0.62% a month +/- 0.41 (t 1.49, 100 months)**, halves +0.55% / +0.68%,
+    2x cost +0.58%; train +0.18% (t 0.5). Fixed reading "inconclusive" (t between 1 and 2).
+  - Opportunistic vs SPY is negative even with survivors' upward bias: -0.40% / -0.46% a month (train / test), -1.26% at
+    2x cost (t -3.1). Routine -0.47% / -1.09%. So as a long-only trade it loses after costs; only the spread is positive.
+  - Descriptive: the spread is in small caps (20th-50th pct, +1.37%, t 1.85); NYSE median and up +0.04%. 920 / 1,626
+    opportunistic positions (train / test) on 365 / 609 issuers.
+- Reading: no sign of a tradable long-only edge for a small account. Survivorship-free prices (paid) could only tell
+  whether the small-cap spread is real; a long-short version needs borrow on small caps.
+- `classify()` must stay vectorised (owner x year presence counted with groupby); the first loop version ran 10+ min.
+  The run itself takes ~5 min of CPU (it ran 2h40m wall because the laptop slept).
