@@ -743,13 +743,19 @@ resting order has tested the fills. Report: `reports/Consolidated research and h
   shared budget of 12 requests a second plus a burst of 6, pulls and price cuts first, newest price wins; every request saved as `pending` before it is sent (can't save = not sent, except pulls);
   quotes only while pmus.db says the match is live. `research/triangulation/replay.py first|test` runs recorded data through the live engine: +2.4% / +2.6% against
   budget.py's +1.9% / +2.6%, contracts by match correlate 0.99, waits under 0.25s. Server check: 70s with upcoming matches treated as live, 10 quotes, 0 errors,
-  ~21 ms from global's change to our request. Before any real two-sided pilot: fills arriving after an order was replaced are missed (`by_order` drops the id).
+  ~21 ms from global's change to our request.
 - **Shadow running on the server since Dec 28 2026 02:38 UTC** (user's decision; service `mm-hedged`, `/var/lib/tradingbot/mm_hedged.db`, no orders). It answers one question: do we keep
   up in live matches? The profit verdict stays with `forward.py` (which still simulates 15 a second). Dashboard: http://localhost:8502/#/hedged (`/api/hedged`, `webapi/hedged.py`).
   - Request cap: 15 a second with a burst of 15 let 29 through in one second on recorded matches (limit 25 for our whole address; another docs page says 20). 12 + 6 = at most 18, same
     simulated return (+2.65% vs +2.64%), slowest 1% of waits 0.36s on the worst day. The rulebook (5.3(c), Apr 2026) bans "excessive messaging" without a number; we'd send ~36,000 requests
     a day (~60 a fill): ask Polymarket US in writing before any real pilot.
   - Fixed Dec 28: a feed marked down after 20 quiet seconds never came back until the match list changed (`Maker.heard`).
+- **Live fill tracking rebuilt Dec 27 2026 (live path only, never run against the exchange).** Before, a fill racing with a cancel, a re-price or the answer to a place was lost, and one
+  seen by both the stream and a lookup could count twice. Now every live order has a record (`Order`, table `ml_orders`) that outlives its quote; stream and lookup totals are compared with
+  what is booked, and it is looked up until final, across restarts. Halts: an order unconfirmed for 2 min, a re-price that returns a new id, an unknown fill while a place has no answer.
+  Shadow replay of Dec 2-6 identical before and after (11,592 rows), so the server's copy wasn't updated.
+  - Docs (Dec 27): modify's answer is an empty acknowledgement and quantity is the total incl. filled; whether the id stays, and how fills then count, isn't stated. Modifies done as cancel/replace can
+    be rejected for a 5s "Order Processing Max Delay Exceeded". Both need a first real order to settle. Not covered: a place with no answer that fills and never shows on the stream.
 - **Adversarial audit (Dec 27 2026; `research/hedge_audit/`, fill-ladder rule 61b9516f; report `reports/Hedged quoting adversarial audit.md`):** ROBUST TO THE FILL MODEL by its rule, real
   fills still unproven. 693 matches: base +2.67% +/- 0.56, always last in line +2.5%, only trades past our price +2.6% (t 4.0), 2c+ past it +2.4% (t 2.7); with 15 requests/s and 1s:
   +1.2% (t 2.2, ~$18/day) and +0.7% (t 0.9). 5s reaction +0.6%.

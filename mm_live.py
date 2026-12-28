@@ -36,7 +36,10 @@ cancelled by id; nothing ever cancels by "all markets" (that would cancel the ac
 
 Fills: shadow uses mm_sim's queue model (join behind the size shown at our price, fill on trades at our price after the
 queue, all at once on a trade through it). Live takes the exchange's: the private order stream for speed, and a lookup of
-each resting order every LOOKUP_S as the truth (cumQuantity). Settlement from Polymarket US's own settlement price.
+each resting order every LOOKUP_S as the truth (cumQuantity). Every live order keeps a record (Order, ml_orders) after its quote
+is gone, and is looked up until the exchange calls it final, so a fill that races with a cancel or a re-price is still booked, once.
+Quoting halts if an order stays unconfirmed, or if a re-price comes back under a new order id (the docs don't say how fills are
+counted then). Settlement from Polymarket US's own settlement price.
 """
 
 from __future__ import annotations
@@ -65,6 +68,12 @@ log = logging.getLogger(__name__)
 EPS = 1e-9
 PRIVATE_PATH = "/v1/ws/private"
 LOOKUP_S = 15.0
+CONFIRM_S = 3.0                    # an order no longer quoted: look it up this often until the exchange calls it final
+UNCONFIRMED_S = 120.0              # still not final after this long: stop quoting until it is
+KEEP_S = 3600.0                    # keep a final order's record this long, for late messages
+LOOKUP_GAP_S = 0.2                 # between lookups: at most 5 a second out of the 25 all our programs share
+LOOKUP_BATCH = 15
+UNCONFIRMED = "orders not confirmed"
 UNSAVED = "can't save orders"
 EXPIRE_S = 600.0                   # every resting order expires 10 min after it was placed or last moved
 ORPHAN_S = 600.0                   # a place with no answer: look for it among open orders this long
@@ -78,6 +87,8 @@ CREATE TABLE IF NOT EXISTS ml_fills (id INTEGER PRIMARY KEY, ts REAL NOT NULL, m
     team INTEGER NOT NULL, us_side INTEGER NOT NULL, price REAL NOT NULL, qty REAL NOT NULL, cost REAL NOT NULL, order_id TEXT,
     trade_id TEXT, src TEXT, start_ts REAL, settlement REAL, payout REAL, pnl REAL, settled_ts REAL);
 CREATE INDEX IF NOT EXISTS idx_ml_fills ON ml_fills (mode, settled_ts);
+CREATE TABLE IF NOT EXISTS ml_orders (order_id TEXT PRIMARY KEY, mode TEXT NOT NULL, cid TEXT NOT NULL, team INTEGER NOT NULL, slug TEXT NOT NULL,
+    side0 INTEGER NOT NULL, start_ts REAL, ts REAL NOT NULL, final_ts REAL);
 CREATE TABLE IF NOT EXISTS ml_meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS ml_status (id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT, started_ts REAL, updated_ts REAL, links INTEGER,
     quotes INTEGER, halted TEXT, feeds TEXT, note TEXT);
@@ -173,6 +184,21 @@ class Quote:
     filled: float = 0                  # shares filled on this order id so far (modify's quantity counts them)
     queue: float = 0.0                 # shadow only: contracts ahead of us
     ts: float = 0.0
+
+
+@dataclass
+class Order:
+    """A live order, kept after its quote is gone. `booked` is what is in ml_fills; the stream and the lookups each give a running total,
+    and only the part above `booked` is ever added, so neither can miss a fill for good or count one twice."""
+    key: tuple[str, int]
+    m: dict                            # its match, kept in case the link goes away
+    ts: float
+    booked: float = 0.0
+    paid: float = 0.0                  # booked contracts x their price on the long book
+    streamed: float = 0.0
+    checked: float = -math.inf         # last lookup
+    closed: float | None = None        # when it was first seen without a quote
+    final: float | None = None         # when the exchange called it final
 
 
 class Bucket:
@@ -364,7 +390,7 @@ class Engine:
         self.pending_usd.pop(key, None)
         q = self.quotes.get(key)
         if action["kind"] == "pull":
-            if ok or (http is not None and 400 <= http < 500):        # a 4xx on cancel: it's gone already (filled / cancelled)
+            if ok or (http is not None and 400 <= http < 500 and http != 429):   # a 4xx on cancel: it's gone already (429: never looked at)
                 if q is not None:
                     self.by_order.pop(q.order_id or "", None)
                 self.quotes.pop(key, None)
@@ -388,8 +414,9 @@ class Engine:
             if self.errors >= self.limits.max_errors:
                 self.halted = f"{self.errors} failed sends in a row"
 
-    def fill(self, key: tuple[str, int], qty: float, price: float) -> None:
-        """Book a fill on a side: position up, resting size down, the other team's quote pulled by the next evaluate."""
+    def fill(self, key: tuple[str, int], qty: float, price: float, order_id: str | None = None) -> None:
+        """Book a fill on a side: position up, resting size down, the other team's quote pulled by the next evaluate. With an order id, only
+        that order's own quote shrinks (the fill may belong to one already replaced)."""
         if qty <= 0:
             return
         self.held[key] = self.held.get(key, 0) + qty
@@ -399,7 +426,7 @@ class Engine:
         else:
             self.open_cost += qty * price
         q = self.quotes.get(key)
-        if q is not None:
+        if q is not None and order_id in (None, q.order_id):
             q.left = max(0.0, q.left - qty)
             q.filled += qty                                       # unrounded: lookup() compares it with the exchange's fractional total
             if q.left <= 1e-6:
@@ -490,6 +517,30 @@ class Store:
             self.con.execute("INSERT INTO ml_fills (ts, mode, cid, slug, team, us_side, price, qty, cost, order_id, trade_id, src, start_ts) "
                              "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (ts, mode, key[0], m["slug"], key[1], us_side_of(m["side0"], key[1]),
                                                                     price, qty, round(qty * price, 4), order_id, trade_id, src, m.get("start_ts")))
+
+    @_locked
+    def order(self, order_id: str, mode: str, o: Order) -> None:
+        with self.con:
+            self.con.execute("INSERT INTO ml_orders VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(order_id) DO UPDATE SET final_ts = excluded.final_ts",
+                             (order_id, mode, *o.key, o.m["slug"], o.m["side0"], o.m.get("start_ts"), o.ts, o.final))
+
+    @_locked
+    def unconfirmed_orders(self, mode: str) -> dict[str, Order]:
+        """Orders an earlier run left without a final answer, with what was booked on them."""
+        out = {}
+        for oid, cid, team, slug, side0, start, ts in self.con.execute(
+                "SELECT order_id, cid, team, slug, side0, start_ts, ts FROM ml_orders WHERE mode = ? AND final_ts IS NULL", (mode,)).fetchall():
+            o = Order((cid, team), dict(cid=cid, slug=slug, side0=side0, start_ts=start), ts)
+            for price, qty, src in self.con.execute("SELECT price, qty, src FROM ml_fills WHERE order_id = ?", (oid,)):
+                o.booked += qty
+                o.paid += qty * (price if us_side_of(side0, team) == 0 else 1 - price)
+                o.streamed += qty if src == "stream" else 0
+            out[oid] = o
+        return out
+
+    @_locked
+    def trade_ids(self, mode: str, since: float) -> set[str]:
+        return {r[0] for r in self.con.execute("SELECT trade_id FROM ml_fills WHERE mode = ? AND ts >= ? AND trade_id IS NOT NULL", (mode, since))}
 
     @_locked
     def open_positions(self, mode: str) -> dict[tuple[str, int], tuple[float, float]]:
@@ -622,6 +673,11 @@ class Maker(ML.MmLogger):
         self.loops: list[float] = []
         self.orphans: list[tuple[float, dict]] = []
         self.started = wall()
+        self.orders: dict[str, Order] = {}                        # live only: every order of ours, by exchange id
+        self.early: list[tuple[float, str, float, float | None, str, str | None]] = []   # stream fills on ids we don't know (yet)
+        if trader is not None:
+            self.orders = store.unconfirmed_orders(self.mode)
+            self.seen_trades = store.trade_ids(self.mode, self.started - 86400)
 
     # mm_logger's parsers fill these buffers; the maker keeps none of it.
     def flush(self) -> None:
@@ -750,6 +806,7 @@ class Maker(ML.MmLogger):
         if q is None or not q.order_id:
             return False, None, None, {"error": "no order id"}, body
         if a["kind"] == "move":
+            a["total"] = float(body["quantity"])                  # what the exchange was told, filled shares included
             http, resp = self.trader.modify_order(q.order_id, body)
             return http == 200, resp.get("id") or q.order_id, http, resp, body
         http, resp = self.trader.cancel_order(q.order_id, slug)
@@ -779,8 +836,10 @@ class Maker(ML.MmLogger):
                 ok, oid, http, resp, body = await asyncio.to_thread(self._send, key, a)
         except Exception as exc:                       # a bug or transport trouble: count it as a failed send
             ok, oid, http, resp, body = False, None, None, {"error": f"{type(exc).__name__}: {exc}"}, None
-        now = self.wall()
+        now, before = self.wall(), getattr(self.engine.quotes.get(key), "order_id", None)      # done() changes the quote in place
         self.engine.done(key, a, ok, oid, http, now)
+        if self.trader is not None:
+            self.after_send(key, a, ok, oid, before)
         if self.mode == "shadow":
             if ok and a["kind"] in ("place", "move"):
                 self.engine.join_queue(key)
@@ -824,21 +883,54 @@ class Maker(ML.MmLogger):
             asyncio.get_running_loop().create_task(self._do(key, a))
 
     # -- live order stream and lookups --------------------------------------------------------------
-    def live_fill(self, order_id: str | None, qty: float, yes_px: float | None, trade_id: str | None, src: str) -> None:
+    def order_of(self, order_id: str | None) -> Order | None:
+        """The record of one of our orders, made on first sight."""
+        o = self.orders.get(order_id or "")
         key = self.engine.by_order.get(order_id or "")
-        if key is None or qty <= 0:
+        if o is None and key is not None and key[0] in self.engine.links:
+            o = self.orders[order_id] = Order(key, self.engine.links[key[0]], self.wall())  # type: ignore[index]
+            self.save(self.store.order, order_id, self.mode, o)
+        return o
+
+    def after_send(self, key: tuple[str, int], a: dict, ok: bool, oid: str | None, before: str | None) -> None:
+        """Live: square the quote with fills that arrived while the request was out, and book the ones that came before its id did."""
+        if not ok or a["kind"] == "pull" or not oid:
             return
+        o, q = self.order_of(oid), self.engine.quotes.get(key)
+        if a["kind"] == "move" and before is not None and oid != before:
+            self.engine.halted = self.engine.halted or f"a re-price changed the order id ({before} -> {oid}): how its fills are counted is unverified"
+        if o is not None and q is not None:
+            q.filled, q.left = o.booked, max(0.0, a.get("total", a["qty"]) - o.booked)
+            if q.left <= 1e-6:
+                self.engine.quotes.pop(key, None)
+        mine, self.early = [e for e in self.early if e[1] == oid], [e for e in self.early if e[1] != oid]
+        for _, _, qty, px, trade_id, _ in mine:
+            self.live_fill(oid, qty, px, trade_id, "stream")
+
+    def live_fill(self, order_id: str | None, qty: float, yes_px: float | None, trade_id: str | None, src: str, slug: str | None = None) -> None:
+        """One trade from the private stream. An id we don't know is kept: the exchange's answer to our request may still be on its way."""
+        if qty <= 0 or not order_id or trade_id in self.seen_trades:
+            return
+        o = self.order_of(order_id)
+        if o is None:
+            if trade_id and all(e[4] != trade_id for e in self.early):
+                self.early.append((self.wall(), order_id, qty, yes_px, trade_id, slug))
+            return
+        if yes_px is None:
+            return                                                # no price: the next lookup books it
         if trade_id:
-            if trade_id in self.seen_trades:
-                return
             self.seen_trades.add(trade_id)
-        m = self.engine.links.get(key[0])
-        if m is None:
+        o.streamed += qty
+        self._book(order_id, o, min(qty, o.streamed - o.booked), yes_px, trade_id, src)
+
+    def _book(self, order_id: str, o: Order, qty: float, yes_px: float, trade_id: str | None, src: str) -> None:
+        if qty <= 1e-6:
             return
-        price = yes_px if us_side_of(m["side0"], key[1]) == 0 else round(1 - (yes_px or 0), 4)
-        self.engine.fill(key, qty, price)
-        self.save(self.store.fill, self.mode, self.wall(), key, m, price, qty, order_id, trade_id, src)
-        self.dirty.update({key, (key[0], 1 - key[1])})
+        o.booked, o.paid = o.booked + qty, o.paid + qty * yes_px
+        price = round(yes_px if us_side_of(o.m["side0"], o.key[1]) == 0 else 1 - yes_px, 4)
+        self.engine.fill(o.key, qty, price, order_id)
+        self.save(self.store.fill, self.mode, self.wall(), o.key, o.m, price, qty, order_id, trade_id, src)
+        self.dirty.update({o.key, (o.key[0], 1 - o.key[1])})
 
     async def _private(self, ssl_ctx: ssl.SSLContext | None) -> None:
         import websockets
@@ -857,7 +949,7 @@ class Maker(ML.MmLogger):
                         except asyncio.TimeoutError:
                             continue
                         for f in parse_private(raw):
-                            self.live_fill(f["order_id"], f["qty"], f["yes_px"], f["trade_id"], "stream")
+                            self.live_fill(f["order_id"], f["qty"], f["yes_px"], f["trade_id"], "stream", f["slug"])
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -866,23 +958,125 @@ class Maker(ML.MmLogger):
             self.dirty.update(self.engine.quotes)
             await asyncio.sleep(3)
 
-    def lookup(self) -> None:
-        """The truth for live fills: each resting order's cumQuantity against what we booked on it."""
-        for key, q in list(self.engine.quotes.items()):
-            if not q.order_id or q.order_id.startswith("shadow-"):
-                continue
+    def resting_ids(self) -> set[str]:
+        return {q.order_id for q in self.engine.quotes.values() if q.order_id and not q.order_id.startswith("shadow-")}
+
+    def due(self) -> list[str]:
+        """Orders to look up now: those without a quote first (oldest check first) until they are final, then the resting ones."""
+        now, resting = self.wall(), self.resting_ids()
+        for oid in resting:
+            self.order_of(oid)
+        out = []
+        for oid, o in list(self.orders.items()):
+            if oid in resting:
+                o.closed = None
+            elif o.closed is None:
+                o.closed = now
+            if o.final is not None:
+                if now - o.final > KEEP_S:
+                    del self.orders[oid]
+            elif o.key not in self.engine.busy and now - o.checked >= (LOOKUP_S if oid in resting else CONFIRM_S):
+                out.append((oid in resting, o.checked, oid))
+        return [oid for _, _, oid in sorted(out)][:LOOKUP_BATCH]
+
+    def ask(self, ids: list[str]) -> list[tuple[str, dict]]:
+        """Reads only (worker thread): the exchange's view of these orders."""
+        out = []
+        for i, oid in enumerate(ids):
+            if i:
+                time.sleep(LOOKUP_GAP_S)
             try:
-                o = self.trader.order(q.order_id)
+                out.append((oid, self.trader.order(oid)))
             except Exception as exc:
-                log.warning("order lookup %s: %s", q.order_id, exc)
+                log.warning("order lookup %s: %s", oid, exc)
+                out.append((oid, {}))
+        return out
+
+    def book_answers(self, answers: list[tuple[str, dict]]) -> list[tuple[str, str]]:
+        """Book what the exchange says was filled and close final orders. Returns (id, slug) of orders still open though we no longer quote them."""
+        now, resting, again = self.wall(), self.resting_ids(), []
+        for oid, d in answers:
+            o = self.orders.get(oid)
+            if o is None:
                 continue
-            cum = ML.num(o.get("cumQuantity")) or 0.0
-            if cum > q.filled + EPS:
-                self.live_fill(q.order_id, cum - q.filled, ML.num(o.get("avgPx")), None, "lookup")
-            if o.get("state") in FINAL and key in self.engine.quotes:
-                self.engine.quotes.pop(key, None)
-                self.engine.by_order.pop(q.order_id, None)
-                self.dirty.add(key)
+            o.checked = now
+            cum, avg = ML.num(d.get("cumQuantity")) or 0.0, ML.num(d.get("avgPx"))
+            if cum > o.booked + 1e-6 and avg is not None:
+                n = cum - o.booked
+                self._book(oid, o, n, min(1.0, max(0.0, (avg * cum - o.paid) / n)), None, "lookup")   # the price of the missing part
+            if d.get("state") in FINAL and cum <= o.booked + 1e-6:
+                o.final = now
+                self.save(self.store.order, oid, self.mode, o)
+                q = self.engine.quotes.get(o.key)
+                if q is not None and q.order_id == oid:
+                    self.engine.quotes.pop(o.key, None)
+                self.engine.by_order.pop(oid, None)
+                self.dirty.add(o.key)
+            elif d.get("state") and d["state"] not in FINAL and oid not in resting and oid not in self.resting_ids():
+                again.append((oid, o.m["slug"]))
+        late = [oid for oid, o in self.orders.items() if o.final is None and o.closed is not None and now - o.closed > UNCONFIRMED_S]
+        if late and not self.engine.halted:
+            self.engine.halted = f"{UNCONFIRMED}: {len(late)} still open or unknown, first {late[0]}"
+            log.error(self.engine.halted)
+        elif not late and (self.engine.halted or "").startswith(UNCONFIRMED):
+            self.engine.halted = None
+            self.dirty.update(self.engine.keys())
+        return again
+
+    def cancel_again(self, orders: list[tuple[str, str]]) -> None:
+        for oid, slug in orders:
+            try:
+                http, _ = self.trader.cancel_order(oid, slug)
+                log.warning("cancelled %s again: it was still open without a quote (http %s)", oid, http)
+            except Exception as exc:
+                log.warning("cancel %s: %s", oid, exc)
+
+    def lookup(self) -> None:
+        """The truth for live fills: each order's cumQuantity against what we booked on it. (run() does the same without blocking the loop.)"""
+        self.cancel_again(self.book_answers(self.ask(self.due())))
+
+    async def _lookups(self) -> None:
+        """Beside the quoting loop, so a slow answer never holds up a re-price."""
+        swept = -1e18
+        while True:
+            try:
+                ids = self.due()
+                again = self.book_answers(await asyncio.to_thread(self.ask, ids))
+                again = [(oid, slug) for oid, slug in again if oid not in self.resting_ids()]
+                if again:
+                    await asyncio.to_thread(self.cancel_again, again)
+                if time.monotonic() - swept >= LOOKUP_S:
+                    swept = time.monotonic()
+                    self.check_early()
+                    if self.orphans:
+                        await asyncio.to_thread(self.sweep_orphans)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("order lookups")
+            await asyncio.sleep(1)
+
+    def check_early(self) -> None:
+        """Fills on ids that aren't ours are the account holder's own, unless a place on that market got no answer: then stop and have it checked."""
+        now = self.wall()
+        lost = {body["marketSlug"]: ts for ts, body in self.orphans}
+        for ts, oid, qty, _, _, slug in self.early:
+            if slug in lost and ts >= lost[slug] - 5 and not self.engine.halted:
+                self.engine.halted = f"a fill of {qty:g} on unknown order {oid} while a place on {slug} has no answer: check the account"
+                log.error(self.engine.halted)
+        self.early = [e for e in self.early if now - e[0] <= ORPHAN_S]
+
+    def confirm(self, seconds: float = 10.0) -> int:
+        """At the end: look up what we cancelled until it is final. Returns how many are left (the next start picks those up)."""
+        end = time.monotonic() + seconds
+        while True:
+            for o in self.orders.values():
+                o.checked = -math.inf
+            self.lookup()
+            left = sum(o.final is None for o in self.orders.values())
+            if not left or time.monotonic() >= end:
+                return left
+            time.sleep(0.5)
 
     def sweep_orphans(self) -> int:
         """Places that got no answer: an open order on that market with the same side, price and size that we don't know
@@ -903,6 +1097,13 @@ class Maker(ML.MmLogger):
                         http, _ = self.trader.cancel_order(o["id"], body["marketSlug"])
                         log.warning("cancelled an order with no answer at send: %s (http %s)", o["id"], http)
                         found, n = True, n + 1
+                        cid = self.engine.by_slug.get(body["marketSlug"])
+                        if cid:                                   # whatever it filled before the cancel is ours: the lookups book it
+                            m = self.engine.links[cid]
+                            us = 0 if body["side"] == "BID" else 1
+                            rec = Order((cid, next(j for j in (0, 1) if us_side_of(m["side0"], j) == us)), m, now)
+                            self.save(self.store.order, o["id"], self.mode, rec)
+                            self.orders[o["id"]] = rec
                         break
             except Exception as exc:
                 log.warning("orphan sweep: %s", exc)
@@ -950,7 +1151,7 @@ class Maker(ML.MmLogger):
             e.halted = None
 
     async def _housekeeping(self, seconds: float) -> None:
-        end, refreshed, slow, looked = time.monotonic() + seconds, -1e18, -1e18, -1e18
+        end, refreshed, slow = time.monotonic() + seconds, -1e18, -1e18
         in_play, retried, woke = -1e18, -1e18, time.monotonic()
         while time.monotonic() < end:
             now_m = time.monotonic()
@@ -986,11 +1187,6 @@ class Maker(ML.MmLogger):
                           len(self.engine.live or ()), len(self.engine.quotes))
                 self.note(self.store.status, mode=self.mode, started_ts=self.started, updated_ts=self.wall(), links=len(self.links),
                                   quotes=len(self.engine.quotes), halted=self.engine.halted, feeds=json.dumps(self.engine.feeds))
-            if self.trader is not None and now_m - looked >= LOOKUP_S:
-                looked = now_m
-                await asyncio.to_thread(self.lookup)
-                if self.orphans:
-                    await asyncio.to_thread(self.sweep_orphans)
             self.step()
             woke = time.monotonic()
             await asyncio.sleep(0.02 if self.engine.limits.hedged else 0.05)
@@ -1000,7 +1196,7 @@ class Maker(ML.MmLogger):
         tasks = [asyncio.create_task(self._global(ssl_ctx)), asyncio.create_task(self._us(ssl_ctx))]
         if self.trader is not None:
             self.engine.feeds["private"] = False
-            tasks.append(asyncio.create_task(self._private(ssl_ctx)))
+            tasks += [asyncio.create_task(self._private(ssl_ctx)), asyncio.create_task(self._lookups())]
         hk = asyncio.create_task(self._housekeeping(seconds))
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -1018,6 +1214,10 @@ class Maker(ML.MmLogger):
             await asyncio.gather(*tasks, return_exceptions=True)
             n = await asyncio.to_thread(self.cancel_ours)
             log.info("stopped: cancelled %d resting orders", n)
+            if self.trader is not None:
+                left = await asyncio.to_thread(self.confirm)
+                if left:
+                    log.warning("%d orders without a final answer: the next start looks them up", left)
             self.flush_unsaved()
             self.note(self.store.status, mode=self.mode, updated_ts=self.wall(), quotes=0, note="stopped")
 

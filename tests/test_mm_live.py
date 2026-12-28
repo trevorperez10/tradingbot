@@ -410,3 +410,176 @@ def test_a_feed_marked_down_for_being_quiet_comes_back_with_its_next_message(tmp
     mk.on_us("{}", T + 22)
     mk.on_global("PONG", T + 22)
     assert mk.engine.feeds == {"global": True, "us": True} and K0 in mk.dirty
+
+
+# -- live fills that race with a cancel, a re-price or an answer ----------------------------------------
+class Exchange(FakeTrader):
+    """Orders with a real state. `before` runs inside a write, before it is answered: a fill racing with our request."""
+    def __init__(self):
+        super().__init__()
+        self.book, self.before, self.http = {}, lambda oid: None, 200
+
+    def create_order(self, body, idempotency_key):
+        oid = f"n{len(self.book) + 1}"
+        self.book[oid] = dict(total=float(body["quantity"]), px=float(body["price"]["value"]), cum=0.0, paid=0.0, state="ORDER_STATE_NEW")
+        self.before(oid)
+        return 200, {"id": oid}
+
+    def modify_order(self, oid, body):
+        self.before(oid)
+        self.book[oid].update(total=float(body["quantity"]), px=float(body["price"]["value"]))
+        return 200, {}
+
+    def cancel_order(self, oid, slug):
+        self.calls.append(("cancel", oid))
+        self.before(oid)
+        if self.http == 200 and self.book[oid]["state"] != "ORDER_STATE_FILLED":
+            self.book[oid]["state"] = "ORDER_STATE_CANCELED"
+        return self.http, {}
+
+    def trade(self, oid, qty, px=None):
+        o = self.book[oid]
+        o["cum"], o["paid"] = o["cum"] + qty, o["paid"] + qty * (px or o["px"])
+        if o["cum"] >= o["total"] - 1e-9:
+            o["state"] = "ORDER_STATE_FILLED"
+
+    def order(self, oid):
+        o = self.book[oid]
+        return {"id": oid, "state": o["state"], "cumQuantity": str(o["cum"]), "avgPx": {"value": str(o["paid"] / o["cum"])} if o["cum"] else None}
+
+
+def live(tmp_path):
+    ex = Exchange()
+    mk = maker(tmp_path, ex, "live")
+    clock = [T]
+    mk.wall = lambda: clock[0]
+    asyncio.run(mk._do(K0, {"kind": "place", "price": 0.57, "qty": 5}))
+    return ex, mk, clock
+
+
+def fills(mk):
+    return mk.store.con.execute("SELECT price, qty, src FROM ml_fills ORDER BY id").fetchall()
+
+
+@pytest.mark.parametrize("http", [200, 400])
+def test_a_fill_just_before_a_cancel_is_booked_by_the_stream_or_else_by_the_lookup(tmp_path, http):
+    for i, stream in enumerate((True, False)):
+        (tmp_path / str(i)).mkdir()
+        ex, mk, clock = live(tmp_path / str(i))
+        ex.http, ex.before = http, lambda oid: ex.trade(oid, 5 if http == 400 else 2)
+        asyncio.run(mk._do(K0, {"kind": "pull"}))
+        assert not mk.engine.quotes and not fills(mk)
+        n = 5 if http == 400 else 2
+        if stream:
+            mk.live_fill("n1", n, 0.57, "t1", "stream")
+        mk.lookup()
+        mk.live_fill("n1", n, 0.57, "t1", "stream")                          # again, or late: nothing more
+        assert fills(mk) == [(0.57, float(n), "stream" if stream else "lookup")] and mk.engine.held[K0] == n
+        assert mk.orders["n1"].final is not None and mk.store.unconfirmed_orders("live") == {}
+
+
+def test_a_fill_while_a_reprice_is_out_leaves_the_right_size_resting(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    ex.before = lambda oid: ex.trade(oid, 2)
+    asyncio.run(mk._do(K0, {"kind": "move", "price": 0.55, "qty": 5}))
+    mk.live_fill("n1", 2, 0.57, "t1", "stream")
+    q = mk.engine.quotes[K0]
+    assert (q.price, q.left, q.filled) == (0.55, 3, 2)                       # 5 in all, 2 gone
+    ex.trade("n1", 1)
+    clock[0] += M.LOOKUP_S
+    mk.lookup()
+    assert fills(mk) == [(0.57, 2.0, "stream"), (0.55, 1.0, "lookup")] and mk.engine.quotes[K0].left == 2   # the missing part's own price
+
+
+def test_the_stream_heard_during_a_reprice_is_not_undone_by_its_answer(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    ex.before = lambda oid: (ex.trade(oid, 2), mk.live_fill(oid, 2, 0.57, "t1", "stream"))
+    mk.store.con.execute("SELECT 1")
+    asyncio.run(mk._do(K0, {"kind": "move", "price": 0.55, "qty": 5}))
+    assert mk.engine.quotes[K0].left == 3 and mk.engine.quotes[K0].filled == 2 and mk.engine.held[K0] == 2
+
+
+def test_a_fill_heard_before_the_place_is_answered_is_kept_and_booked(tmp_path):
+    ex = Exchange()
+    mk = maker(tmp_path, ex, "live")
+    ex.before = lambda oid: (ex.trade(oid, 2), mk.live_fill(oid, 2, 0.57, "t1", "stream"), mk.live_fill(oid, 2, 0.57, "t1", "stream"))
+    asyncio.run(mk._do(K0, {"kind": "place", "price": 0.57, "qty": 5}))
+    assert fills(mk) == [(0.57, 2.0, "stream")] and mk.engine.quotes[K0].left == 3 and mk.early == []
+    mk.live_fill("the-holders-own", 7, 0.5, "t2", "stream")
+    assert len(fills(mk)) == 1
+
+
+def test_the_lookup_first_and_the_stream_after_count_once(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    ex.trade("n1", 2)
+    mk.lookup()
+    mk.live_fill("n1", 2, 0.57, "t1", "stream")
+    ex.trade("n1", 1)
+    mk.live_fill("n1", 1, 0.57, "t2", "stream")
+    assert [f[1:] for f in fills(mk)] == [(2.0, "lookup"), (1.0, "stream")] and mk.engine.quotes[K0].left == 2
+
+
+def test_a_late_fill_on_an_old_order_does_not_shrink_the_new_quote_and_survives_a_lost_link(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    asyncio.run(mk._do(K0, {"kind": "pull"}))
+    asyncio.run(mk._do(K0, {"kind": "place", "price": 0.56, "qty": 5}))
+    mk.live_fill("n1", 2, 0.57, "t1", "stream")
+    assert mk.engine.quotes[K0].order_id == "n2" and mk.engine.quotes[K0].left == 5 and mk.engine.held[K0] == 2
+    mk.set_links([])
+    mk.live_fill("n1", 1, 0.57, "t2", "stream")
+    assert sum(f[1] for f in fills(mk)) == 3
+
+
+def test_an_order_still_open_without_a_quote_is_cancelled_again_and_halts_quoting_if_never_confirmed(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    ex.http = 400                                                            # refused, and the order in fact still rests
+    asyncio.run(mk._do(K0, {"kind": "pull"}))
+    mk.lookup()
+    assert ex.calls == [("cancel", "n1")] * 2 and mk.engine.halted is None
+    clock[0] += M.UNCONFIRMED_S + 1
+    mk.lookup()
+    assert mk.engine.halted.startswith(M.UNCONFIRMED)
+    ex.http = 200
+    clock[0] += M.CONFIRM_S
+    mk.lookup()                                                              # this cancel works
+    clock[0] += M.CONFIRM_S
+    mk.lookup()
+    assert mk.engine.halted is None and mk.orders["n1"].final is not None
+
+
+def test_a_throttled_cancel_keeps_the_quote():
+    e = engine()
+    e.quotes[K0] = M.Quote(0.57, 5, "o1")
+    e.done(K0, {"kind": "pull"}, False, "o1", 429, T)
+    assert K0 in e.quotes
+
+
+def test_a_reprice_that_changes_the_order_id_halts(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    ex.modify_order = lambda oid, body: (200, {"id": "other"})
+    asyncio.run(mk._do(K0, {"kind": "move", "price": 0.55, "qty": 5}))
+    assert "changed the order id" in mk.engine.halted and mk.engine.target(K0, T) is None
+
+
+def test_a_restart_books_what_filled_while_we_were_down(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    mk.live_fill("n1", 1, 0.57, "t1", "stream")
+    ex.trade("n1", 1)
+    ex.trade("n1", 2)
+    mk.store.con.close()
+    mk2 = maker(tmp_path, ex, "live")
+    mk2.refresh_limits()
+    mk2.live_fill("n1", 1, 0.57, "t1", "stream")                             # already on disk
+    assert mk2.confirm(0) == 0 or mk2.confirm(2) == 0
+    assert [f[1:] for f in fills(mk2)] == [(1.0, "stream"), (2.0, "lookup")] and mk2.engine.held[K0] == 3
+    assert ex.book["n1"]["state"] == "ORDER_STATE_CANCELED"                 # it was still open: cancelled
+
+
+def test_an_unknown_fill_while_a_place_has_no_answer_halts(tmp_path):
+    mk = maker(tmp_path, Exchange(), "live")
+    mk.live_fill("z", 2, 0.57, "t1", "stream", LINK["slug"])
+    mk.check_early()
+    assert mk.engine.halted is None                                          # the holder's own order
+    mk.orphans = [(T, M.order_body(LINK["slug"], 0, 0.57, 5, T))]
+    mk.check_early()
+    assert "check the account" in mk.engine.halted
