@@ -47,6 +47,7 @@ class Paths:
     mmk: str | None
     kalshi_ledger: str | None                # kalshi_attribution.py's attribution_positions.csv
     pmus_cash: str | None = None             # pmus_tax_ledger.py's cash-YEAR.csv (fee rebates received)
+    hedged: str | None = None                # mm_live.py --hedged (shadow: sends no orders)
 
     @classmethod
     def from_env(cls) -> "Paths":
@@ -60,7 +61,8 @@ class Paths:
                    pick("TB_MMK_DB", "/var/lib/tradingbot/mmk.db", str(ROOT / "mmk.db")),
                    pick("TB_KALSHI_ATTRIBUTION", "/var/lib/tradingbot/tax-attribution/attribution_positions.csv",
                         str(ROOT / "tax" / "attribution" / "attribution_positions.csv")),
-                   pick("TB_PMUS_CASH", "/var/lib/tradingbot/tax-pmus/cash-2026.csv", str(ROOT / "tax" / "polymarket-us" / "cash-2026.csv")))
+                   pick("TB_PMUS_CASH", "/var/lib/tradingbot/tax-pmus/cash-2026.csv", str(ROOT / "tax" / "polymarket-us" / "cash-2026.csv")),
+                   pick("TB_HEDGED_DB", "/var/lib/tradingbot/mm_hedged.db", str(ROOT / "mm_hedged.db")))
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -309,6 +311,9 @@ def load(paths: Paths, now: float | None = None) -> dict:
             out[f"{key}_scored"] = con.execute(f"SELECT COUNT(*) FROM {scored}").fetchone()[0] if has_table(con, scored) else None
         finally:
             con.close()
+    if paths.hedged:
+        from webapi import hedged
+        out["hedged"] = hedged.load(paths.hedged)
     out["kalshi"], out["kalshi_attr"] = kalshi_attribution(paths.kalshi_ledger)
     out["rebates"] = rebates(paths.pmus_cash)
     out["registry"] = {e.id: e for e in experiments.load()}
@@ -371,7 +376,7 @@ def performance(led: dict, start: float, end: float) -> list[dict]:
     return [{"key": k, **BOOKS[k], "points": daily_series(led[k], start, end)} for k in BOOKS if k in led]
 
 
-ROW_ORDER = ["pmus_trader_real", "pmus_trader_shadow", "pmus_paper_hold", "pmus_prematch_paper", "pmus_maker_subsecond",
+ROW_ORDER = ["pmus_trader_real", "pmus_trader_shadow", "pmus_paper_hold", "pmus_prematch_paper", "hedged_quotes_shadow", "pmus_maker_subsecond",
              "pmus_maker_kalshi_anchor", "pmus_price_rule", "kalshi_lag_real", "kalshi_lag_shadow", "kalshi_lag_paper"]
 
 
@@ -389,6 +394,13 @@ def strategies(d: dict, led: dict, start: float, end: float) -> list[dict]:
         if bk and bk in led:
             m = book_metrics(led[bk], start, end)
             row.update(pnl=m["pnl"], roi=m["roi"], roi_se=m["roi_se"], matches=m["matches"], trades=m["trades"], win_rate=m["win_rate"])
+        elif rid == "hedged_quotes_shadow" and d.get("hedged"):
+            f = d["hedged"]["fills"]
+            m = book_metrics(f, start, end)
+            if m["matches"]:                                          # no win rate: it buys both teams of a match
+                row.update(book="hedged_shadow", pnl=m["pnl"], roi=m["roi"], roi_se=m["roi_se"], matches=m["matches"], trades=m["trades"], win_rate=math.nan)
+            else:
+                row["progress"] = f"{f['cid'].nunique()} matches with a fill, none settled in this range"
         elif rid == "pmus_maker_subsecond" and d.get("mm_scored") is not None:
             row["progress"] = f"{d['mm_scored']} settled matches scored"
         elif rid == "pmus_maker_kalshi_anchor" and d.get("mmk_scored") is not None:
@@ -627,6 +639,14 @@ def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) ->
         comps.append(component("feed", name, "ok" if now - ts <= STALE_S else "stale", ts, now, detail(st),
                                errors=None if st.get("errors") is None else int(st["errors"]), last_error=(st.get("note") or None),
                                ) | {"since_ts": st.get("started_ts")})
+    if d["paths"].hedged:
+        name, st = "Hedged quoting shadow", (d.get("hedged") or {}).get("status")
+        if st is None:
+            comps.append(component("feed", name, "unknown", None, now, "no heartbeat row in the database"))
+        else:
+            ts, halt = float(st["updated_ts"]), st.get("halted")
+            c = component("feed", name, "stale" if halt or now - ts > STALE_S else "ok", ts, now, f"{int(st['links'] or 0)} matches, no orders sent", last_error=halt)
+            comps.append(c | {"since_ts": st.get("started_ts"), "problem": f"{name} halted: {halt}" if halt else None})
     # Data: the newest row actually written, not just the heartbeat.
     if d["paths"].pmus:
         st, q = d.get("pmus_status"), d.get("pmus_last_quote")
@@ -662,9 +682,10 @@ def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) ->
     comps.append(component("strategy", "Stop file", "info" if stop is not None else "unknown", None, now,
                            {True: "present: real orders halted", False: "absent", None: "can't tell from here"}[stop], required=False))
     # Services and timers (systemd). Journal lines aren't readable by the dashboard's user, so no last error from there.
+    services = SERVICES + (("mm-hedged",) if d["paths"].hedged else ())
     if probe and units is None:
-        units = systemd(list(SERVICES) + [j[0] for j in JOBS])
-    for u in SERVICES:
+        units = systemd(list(services) + [j[0] for j in JOBS])
+    for u in services:
         kv = (units or {}).get(u)
         if kv is None:
             comps.append(component("service", u, "unknown", None, now, "systemd not reachable from the dashboard"))

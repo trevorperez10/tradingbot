@@ -43,7 +43,7 @@ ssh "$TARGET" "set -e
     $APP/deploy/tax-ledger.service $APP/deploy/tax-ledger.timer \
     $APP/deploy/pmus-tax-ledger.service $APP/deploy/pmus-tax-ledger.timer $APP/deploy/arb-logger.service \
     $APP/deploy/mm-logger.service $APP/deploy/mm-sim.service $APP/deploy/mm-sim.timer \
-    $APP/deploy/mmk-logger.service $APP/deploy/mmk-sim.service $APP/deploy/mmk-sim.timer $APP/deploy/mm-live.service /etc/systemd/system/   # mm-live: installed, never enabled here
+    $APP/deploy/mmk-logger.service $APP/deploy/mmk-sim.service $APP/deploy/mmk-sim.timer $APP/deploy/mm-live.service $APP/deploy/mm-hedged.service /etc/systemd/system/   # mm-live: installed, never enabled here; mm-hedged (shadow only) is restarted below if it is already running
   sudo systemctl daemon-reload
   # Kalshi lag bot (lagtrader + its hourly settle) retired Dec 6 2026, user's decision: data archived, keep both off.
   sudo systemctl disable --now lagtrader lagtrader-settle.timer >/dev/null 2>&1 || true
@@ -54,6 +54,7 @@ ssh "$TARGET" "set -e
   sudo systemctl restart pmus-logger
   sudo systemctl disable --now arb-logger >/dev/null 2>&1 || true   # arbitrage depth log retired Dec 6 2026 (question answered)
   if [ -f /etc/tradingbot/pmus.env ]; then sudo systemctl enable mm-logger >/dev/null; sudo systemctl restart mm-logger; sudo systemctl enable --now mm-sim.timer >/dev/null; fi   # resting-order test log (needs the US key)
+  sudo systemctl try-restart mm-hedged   # two-sided quoting shadow, sends no orders: picks up new code if running
   sudo systemctl disable --now mmk-logger mmk-sim.timer >/dev/null 2>&1 || true   # Kalshi-anchored maker test ended early Dec 15 2026, user's decision: its log filled the disk
   sudo systemctl enable lagtrader-dashboard >/dev/null
   sudo systemctl restart lagtrader-dashboard

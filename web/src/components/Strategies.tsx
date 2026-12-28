@@ -6,6 +6,10 @@ const STATUS: Record<string, string> = {
   collecting: "text-[#60a5fa]", pass: "text-pos", lead: "text-[#2dd4bf]", stopped: "text-muted", fail: "text-neg", not_supported: "text-neg",
 };
 
+const LINK: Record<string, string> = {
+  pmus_paper_hold: "#/research/pmus_paper_hold", hedged_quotes_shadow: "#/hedged", pmus_maker_subsecond: "#/research/maker", pmus_maker_kalshi_anchor: "#/research/maker",
+};
+
 export default function Strategies({ o }: { o: Overview }) {
   return (
     <Panel title="Strategies" right={<span className="text-[11px] text-muted">{o.range.label} · from experiments.toml</span>}>
@@ -17,7 +21,7 @@ export default function Strategies({ o }: { o: Overview }) {
               <tr key={s.id} title={s.summary}>
                 <td className="max-w-[260px] truncate">
                   <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full ${s.running ? "bg-pos" : "bg-line"}`} title={s.running ? "running" : "not running"} />
-                  {s.id === "pmus_paper_hold" || s.id.startsWith("pmus_maker") ? <a href={s.id === "pmus_paper_hold" ? "#/research/pmus_paper_hold" : "#/research/maker"} className="text-[#60a5fa] hover:underline">{s.title}</a> : s.title}
+                  {LINK[s.id] ? <a href={LINK[s.id]} className="text-[#60a5fa] hover:underline">{s.title}</a> : s.title}
                   {s.attribution && <div className="text-[10px] text-muted">bot positions by exact order id · excluded: {Object.entries(s.attribution.positions).filter(([k]) => k !== "bot").map(([k, n]) => `${n} ${k}`).join(", ") || "none"}</div>}
                 </td>
                 <td><Badge ev={s.evidence} small /></td>

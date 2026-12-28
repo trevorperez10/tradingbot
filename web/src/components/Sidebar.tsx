@@ -1,9 +1,9 @@
 import type { Health } from "../types";
 import { ago, isNum } from "../format";
 
-const NAV = ["Overview", "Strategies", "Backtests", "Paper Trading", "Live Trading", "Markets", "Analytics", "Data", "Execution", "Risk"];
+const NAV = ["Overview", "Strategies", "Shadow Test", "Backtests", "Paper Trading", "Live Trading", "Markets", "Analytics", "Data", "Execution", "Risk"];
 const ICON: Record<string, string> = {
-  Overview: "M3 12l9-8 9 8M5 10v10h14V10", Strategies: "M4 6h16M4 12h10M4 18h6", Backtests: "M12 8v4l3 2M21 12a9 9 0 11-18 0 9 9 0 0118 0",
+  Overview: "M3 12l9-8 9 8M5 10v10h14V10", Strategies: "M4 6h16M4 12h10M4 18h6", "Shadow Test": "M7 7h13l-4-4M17 17H4l4 4", Backtests: "M12 8v4l3 2M21 12a9 9 0 11-18 0 9 9 0 0118 0",
   "Paper Trading": "M7 3h7l5 5v13H7zM14 3v5h5", "Live Trading": "M3 17l6-6 4 4 8-8", Markets: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   Analytics: "M4 19h16M7 16V9M12 16V5M17 16v-4", Data: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zm0 0v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6",
   Execution: "M13 2L4 14h7l-1 8 9-12h-7z", Risk: "M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z",
@@ -14,7 +14,7 @@ const GROUPS: [string, string][] = [["feed", "Feeds (heartbeat)"], ["data", "Dat
 
 // Trading-system health from /api/overview. "Healthy" needs every required component confirmed ok: a component the API
 // couldn't check is "unknown", never green. The API answering says nothing about the trading system.
-const LINKS: Record<string, [string, string]> = { Overview: ["#/", "overview"], Strategies: ["#/research", "research"] };
+const LINKS: Record<string, [string, string]> = { Overview: ["#/", "overview"], Strategies: ["#/research", "research"], "Shadow Test": ["#/hedged", "hedged"] };
 
 export default function Sidebar({ health, apiError, route = "overview" }: { health: Health | undefined; apiError?: boolean; route?: string }) {
   const st = apiError ? "api" : health?.status ?? "none";

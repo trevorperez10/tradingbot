@@ -40,7 +40,7 @@ export default function Performance({ o }: { o: Overview }) {
     <Panel title="Performance" right={<Tabs value={m} options={METRICS} onChange={setM} />} className="h-full">
       <div className="flex flex-wrap gap-x-4 gap-y-1 px-4 text-[11px]">
         {o.performance.map((s) => {
-          const last = s.points.at(-1);
+          const last = s.points[s.points.length - 1];
           const off = hidden.has(s.key);
           return (
             <button key={s.key} onClick={() => setHidden((h) => { const n = new Set(h); n.has(s.key) ? n.delete(s.key) : n.add(s.key); return n; })}

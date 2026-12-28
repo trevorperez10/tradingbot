@@ -237,3 +237,176 @@ def test_executor_cancel_open_refuses_an_empty_market_list():
     t = object.__new__(executor.PmusTrader)
     with pytest.raises(ValueError):
         executor.PmusTrader.cancel_open(t, [])
+
+
+# -- two-sided shadow (--hedged) --------------------------------------------------------------------
+import asyncio
+import dataclasses
+import sqlite3
+
+SLUG = "aec-cs2-a-b"
+K0, K1 = ("c1", 0), ("c1", 1)
+
+
+def hedged(**kw):
+    e = M.Engine(dataclasses.replace(M.HEDGED, stop_file="/nonexistent/MM_STOP", shadow_delay_s=0.0, **kw))
+    e.set_links([LINK])
+    e.feeds, e.live = {"global": True, "us": True}, {"c1"}
+    e.g[K0], e.g[K1] = (0.59, 0.61), (0.39, 0.41)
+    e.us[SLUG] = book([(0.55, 10)], [(0.65, 10)])
+    return e
+
+
+def test_hedged_limits_are_the_forward_rule():
+    import sys
+    sys.path.insert(0, str(ROOT / "research" / "triangulation"))
+    import budget
+    import net
+    import study
+    h, cell = M.HEDGED, budget.CELLS["15 a second, 3c, within 1c"]
+    assert (h.k, h.max_net, h.lean, h.band) == (study.BASE["k"], study.BASE["max_net"], study.BASE["skew"], cell["band"])
+    assert (h.quote_size, h.min_fair) == (net.SIZE, net.MIN_FAIR)
+
+
+def test_hedged_never_sends_more_than_18_requests_in_any_second():
+    """Polymarket US allows 25 a second from our address, shared with the trader and the price log (another page says 20)."""
+    b, sent = M.Bucket(M.HEDGED.req_per_s, M.HEDGED.req_burst), []
+    for i in range(1000):                              # quiet, then 9s of wanting to send every 10 ms
+        now = T + (0 if i < 100 else 5) + i * 0.01
+        if (i < 5 or i >= 100) and b.take(now):
+            sent.append(now)
+    assert max(sum(t <= s < t + 1 for s in sent) for t in sent) <= 18
+
+
+def test_hedged_quotes_both_teams_leans_and_stops_at_the_net_cap():
+    e = hedged()
+    assert (e.target(K0, T), e.target(K1, T)) == (0.57, 0.37)
+    e.fill(K0, 10, 0.57)
+    assert (e.target(K0, T), e.target(K1, T)) == (0.56, 0.37)              # half the cap held: 0.5c lower, rounded down
+    e.fill(K0, 9.5, 0.56)
+    assert e.target(K0, T) is None and e.target(K1, T) == 0.37            # room 0.5: no whole contract left
+    e.fill(K1, 19.5, 0.37)
+    assert e.target(K0, T) == 0.57 and e.open_cost == 0                    # all paired under $1: nothing left to lose
+    e.live = set()
+    assert e.target(K0, T) is None                                         # only while in play
+    e.live, e.g[K0] = {"c1"}, (0.86, 0.88)
+    assert e.target(K0, T) is None                                         # outside 15-85c
+
+
+def test_hedged_schedule_sends_price_cuts_first_within_the_budget_and_only_the_newest_price():
+    e = hedged(req_per_s=1.0, req_burst=2.0)
+    since = {K0: T, K1: T}
+    assert [(k, a["kind"], a["price"], a["qty"]) for k, a, _ in e.schedule(since, T)] == [(K0, "place", 0.57, 10), (K1, "place", 0.37, 10)] and not since
+    for k, p in ((K0, 0.57), (K1, 0.37)):
+        e.done(k, {"kind": "place", "price": p, "qty": 10}, True, f"s{k[1]}", None, T)
+    e.g[K0], e.g[K1] = (0.60, 0.62), (0.38, 0.40)
+    assert e.schedule({K0: T, K1: T}, T) == []                             # 1c away: left alone
+    e.g[K0], e.g[K1] = (0.63, 0.65), (0.35, 0.37)
+    since = {K0: T, K1: T + 0.5}
+    out = e.schedule(since, T + 1)                                         # one request available
+    assert [(k, a["kind"], a["price"]) for k, a, _ in out] == [(K1, "move", 0.33)] and list(since) == [K0]
+    e.g[K0] = (0.64, 0.66)
+    assert [(k, a["price"]) for k, a, _ in e.schedule(since, T + 2)] == [(K0, 0.62)]
+    e.feeds["global"] = False
+    e.busy.clear()
+    assert [a["kind"] for _, a, _ in e.schedule({K0: T, K1: T}, T + 10)] == ["pull", "pull"]
+
+
+def test_hedged_fills_are_fractional_capped_by_the_trade_and_free_the_other_side():
+    e = hedged()
+    e.quotes[K0] = M.Quote(0.57, 10, "s0", queue=5)
+    assert e.shadow_trade(SLUG, 0.57, 6.5, "ORDER_SIDE_SELL") == [(K0, 1.5, 0.57)]      # 5 ahead of us
+    assert e.shadow_trade(SLUG, 0.56, 0.4, "ORDER_SIDE_SELL") == [(K0, 0.4, 0.57)]      # past us, but only 0.4 traded
+    e.fill(K0, 0.4, 0.57)
+    assert e.quotes[K0].left == pytest.approx(9.6) and e.quotes[K0].filled == pytest.approx(0.4)
+
+
+def test_a_fractional_live_fill_is_not_booked_again_by_the_lookup(tmp_path):
+    tr = FakeTrader()
+    tr.order = lambda oid: {"id": oid, "state": "ORDER_STATE_PARTIALLY_FILLED", "cumQuantity": "0.3", "avgPx": {"value": "0.57"}}
+    mk = maker(tmp_path, tr, "live")
+    mk.engine.quotes[K0], mk.engine.by_order["o1"] = M.Quote(0.57, 5, "o1"), K0
+    mk.live_fill("o1", 0.3, 0.57, "t1", "stream")
+    mk.lookup()
+    assert mk.engine.held[K0] == pytest.approx(0.3) and mk.store.con.execute("SELECT COUNT(*) FROM ml_fills").fetchone() == (1,)
+
+
+def test_nothing_is_sent_unless_it_was_saved_first_and_quoting_resumes_once_it_can(tmp_path):
+    tr = FakeTrader()
+    mk = maker(tmp_path, tr, "live")
+    seen, good, a = [], mk.store.action, {"kind": "place", "price": 0.57, "qty": 5}
+    create = tr.create_order
+    tr.create_order = lambda *x, **k: (seen.append(mk.store.con.execute("SELECT status FROM ml_actions").fetchall()), create(*x, **k))[1]
+    asyncio.run(mk._do(K0, a))
+    assert seen == [[("pending",)]]                                        # on disk before it went out
+    assert mk.store.con.execute("SELECT status, order_id FROM ml_actions").fetchall() == [("ok", "x1")]
+
+    def full(*x, **k):
+        raise sqlite3.OperationalError("database or disk is full")
+    mk.store.action = full
+    asyncio.run(mk._do(K1, dict(a, price=0.37)))
+    assert len(tr.calls) == 1 and mk.engine.halted.startswith(M.UNSAVED) and K1 not in mk.engine.busy
+    asyncio.run(mk._do(K0, {"kind": "pull"}))                              # a pull goes out even so
+    assert tr.calls[-1][0] == "cancel" and mk.unsaved and K0 not in mk.engine.quotes
+    fill = mk.store.fill
+    mk.store.fill = full
+    mk.engine.by_order["x1"] = K0
+    mk.live_fill("x1", 2, 0.57, "t9", "stream")
+    held = dict(mk.engine.held)
+    mk.refresh_limits()
+    assert mk.engine.held == held and mk.engine.halted                     # memory is newer than the database: kept
+    mk.unsaved = [((good if f is full and i == 0 else fill), x, k) for i, (f, x, k) in enumerate(mk.unsaved)]
+    mk.store.action, mk.store.fill = good, fill
+    assert mk.flush_unsaved() and mk.engine.halted is None
+    assert mk.store.con.execute("SELECT qty FROM ml_fills").fetchall() == [(2.0,)]
+
+
+def test_hedged_shadow_lands_after_the_delay_and_a_quote_that_would_cross_is_refused(tmp_path):
+    e = hedged()
+    e.mode = "shadow"
+    mk = M.Maker(M.Store(str(tmp_path / "h.db")), e, lambda: [], lambda path: {}, str(tmp_path / "none.db"), wall=lambda: T)
+    mk.store.meta("variant", "hedged")
+
+    async def go():
+        mk.dirty = {K0, K1}
+        mk.step()
+        assert e.busy == {K0, K1} and not e.quotes and e.resting_usd() == pytest.approx(9.4)
+        e.us[SLUG] = book([(0.55, 10)], [(0.56, 10)])                       # the ask drops under our 57c before it arrives
+        await asyncio.sleep(0.05)
+    asyncio.run(go())
+    assert set(e.quotes) == {K1} and e.paused[K0] > T and e.errors == 0
+    mk.on_us(json.dumps({"trade": {"id": "t1", "marketSlug": SLUG, "price": {"value": "0.64"}, "quantity": "4", "taker": {"side": "ORDER_SIDE_BUY"}}}), T)
+    assert e.held[K1] == 4
+    text = M.report(str(tmp_path / "h.db"))
+    assert "refused on arrival 50.0%" in text and "paired: 0%" in text
+
+
+def test_live_cids_needs_a_fresh_in_play_row(tmp_path):
+    db = str(tmp_path / "p.db")
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE pmus_quotes (ts REAL, cid TEXT, live INTEGER)")
+    con.executemany("INSERT INTO pmus_quotes VALUES (?,?,?)", [(T - 9, "a", 0), (T - 1, "a", 1), (T - 9, "b", 1), (T - 1, "b", 0), (T - 99, "c", 1)])
+    con.commit()
+    assert M.live_cids(db, ["a", "b", "c", "d"], T) == {"a"} and M.live_cids(str(tmp_path / "no.db"), ["a"], T) == set()
+
+
+def test_hedged_can_never_run_with_real_money(tmp_path):
+    with pytest.raises(SystemExit):
+        M.main(["--hedged", "--real-money", "--db", str(tmp_path / "x.db")])
+    unit = (ROOT / "deploy" / "mm-hedged.service").read_text()
+    assert "--hedged" in unit and "MM_FLAG" not in unit and "real-money" not in unit and "mm-live.env" not in unit
+
+
+def test_a_feed_marked_down_for_being_quiet_comes_back_with_its_next_message(tmp_path):
+    mk = maker(tmp_path, None, "shadow")
+    clock = [T]
+    mk.wall = lambda: clock[0]
+    mk.set_links([LINK])
+    for feed in ("global", "us"):
+        mk.conn(feed, True)
+    clock[0] = T + 21
+    mk.step()
+    assert mk.engine.feeds == {"global": False, "us": False}
+    mk.on_us("{}", T + 22)
+    mk.on_global("PONG", T + 22)
+    assert mk.engine.feeds == {"global": True, "us": True} and K0 in mk.dirty

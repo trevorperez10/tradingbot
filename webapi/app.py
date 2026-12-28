@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from webapi import data, research
+from webapi import data, hedged, research
 
 DIST = Path(__file__).resolve().parents[1] / "web" / "dist"
 CACHE_S = 15.0
@@ -56,6 +56,12 @@ def research_experiments() -> JSONResponse:
 def research_maker() -> JSONResponse:
     body = cached("research:maker", lambda: research.research_maker(data.Paths.from_env(), time.time()),
                   ttl=300.0)   # the sims rescore hourly; this read takes a few seconds
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/hedged")
+def hedged_shadow() -> JSONResponse:
+    body = cached("hedged", lambda: hedged.page(data.Paths.from_env(), time.time()))
     return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
 

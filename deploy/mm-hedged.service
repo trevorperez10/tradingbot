@@ -1,0 +1,25 @@
+[Unit]
+Description=Two-sided quoting on Polymarket US esports (mm_live.py --hedged): SHADOW ONLY, sends no orders
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Nice=5
+User=bot
+WorkingDirectory=/opt/tradingbot
+# The Polymarket US key only signs the read-only market socket. mm_live.py refuses --hedged together with real money.
+# Running since Dec 28 2026 (user's decision). deploy.sh restarts it if it is running and never enables it.
+EnvironmentFile=/etc/tradingbot/pmus.env
+ExecStart=/opt/tradingbot/.venv/bin/python -u mm_live.py --hedged --seconds 86400 --db /var/lib/tradingbot/mm_hedged.db --pmus-db /var/lib/tradingbot/pmus.db
+Restart=always
+RestartSec=30
+KillSignal=SIGTERM
+TimeoutStopSec=60
+MemoryMax=300M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
