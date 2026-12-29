@@ -9,6 +9,7 @@ import mm_sim as S
 
 ROOT = Path(__file__).resolve().parents[1]
 T = 1_800_000_000.0
+M.LOOKUP_GAP_S = 0.0
 LINK = dict(cid="c1", slug="aec-cs2-a-b", game="cs2", side0=0, tok0="111", tok1="222", start_ts=T, name0="A", name1="B")
 
 
@@ -203,12 +204,18 @@ def test_live_fills_from_stream_and_lookup_are_booked_once(tmp_path):
 
 
 def test_an_unanswered_place_is_found_and_cancelled_but_a_manual_order_is_left(tmp_path):
-    body = M.order_body("aec-cs2-a-b", 0, 0.57, 5, T)
     tr = FakeTrader(open_orders=[{"id": "manual", "side": "BID", "price": {"value": "0.40"}, "quantity": "5"},
                                  {"id": "lost", "side": "BID", "price": {"value": "0.57"}, "quantity": "5"}])
+    tr.create_order = lambda body, idempotency_key: (None, {"error": "Timeout"})
     mk = maker(tmp_path, tr, "live")
-    mk.orphans = [(T, body)]
-    assert mk.sweep_orphans() == 1 and tr.calls == [("cancel", "lost", "aec-cs2-a-b")] and mk.orphans == []
+    asyncio.run(mk._do(K0, {"kind": "place", "price": 0.57, "qty": 5}))
+    assert mk.engine.unknown == {"c1"} and mk.engine.reserved_usd == pytest.approx(5 * 0.57)       # nothing on this match until we know
+    mk.cancel_again(mk.settle_unknown(mk.look_for(mk.in_doubt())))
+    assert tr.calls == [("cancel", "lost", "aec-cs2-a-b")] and mk.unknown == {} and mk.engine.unknown == {"c1"}    # until it is final
+    assert mk.store.con.execute("SELECT status, order_id FROM ml_actions").fetchall() == [("found", "lost")]
+    mk.book_answers([("lost", {"state": "ORDER_STATE_CANCELED", "cumQuantity": "2", "avgPx": {"value": "0.57"}})])
+    mk.reserve()
+    assert mk.engine.held[K0] == 2 and not mk.engine.unknown and not mk.engine.reserved
 
 
 def test_loss_stops_halt_and_the_total_stop_is_permanent(tmp_path):
@@ -575,11 +582,90 @@ def test_a_restart_books_what_filled_while_we_were_down(tmp_path):
     assert ex.book["n1"]["state"] == "ORDER_STATE_CANCELED"                 # it was still open: cancelled
 
 
-def test_an_unknown_fill_while_a_place_has_no_answer_halts(tmp_path):
-    mk = maker(tmp_path, Exchange(), "live")
-    mk.live_fill("z", 2, 0.57, "t1", "stream", LINK["slug"])
-    mk.check_early()
-    assert mk.engine.halted is None                                          # the holder's own order
-    mk.orphans = [(T, M.order_body(LINK["slug"], 0, 0.57, 5, T))]
-    mk.check_early()
-    assert "check the account" in mk.engine.halted
+def doubt(tmp_path, position, keys=(K0,)):
+    """Places without an answer, nothing open on the exchange, this position there; looked at for a minute."""
+    ex, now = Exchange(), [T]
+    ex.create_order = lambda body, idempotency_key: (None, {"error": "Timeout"})
+    ex.open_orders = lambda slugs: []
+    ex.positions = lambda: {LINK["slug"]: {"netPositionDecimal": str(position)}}
+    mk = maker(tmp_path, ex, "live")
+    mk.wall = lambda: now[0]
+    for k in keys:
+        asyncio.run(mk._do(k, {"kind": "place", "price": 0.57 if k == K0 else 0.37, "qty": 5}))
+    for _ in range(12):
+        now[0] += 5
+        mk.settle_unknown(mk.look_for(mk.in_doubt()))
+    return mk
+
+
+def test_a_place_that_left_no_trace_is_written_off_and_quoting_goes_on(tmp_path):
+    mk = doubt(tmp_path, 0)
+    assert not mk.unknown and not mk.engine.unknown and mk.engine.halted is None
+    assert mk.store.con.execute("SELECT status FROM ml_actions").fetchall() == [("not placed",)]
+
+
+@pytest.mark.parametrize("position, keys", [(5, (K0,)), (0, (K0, K1))])          # K0 and K1 could both have filled and cancel out
+def test_what_cannot_be_explained_halts_across_restarts_until_a_person_has_checked(tmp_path, position, keys, capsys):
+    mk = doubt(tmp_path, position, keys)
+    assert M.CHECK in mk.engine.halted and not fills(mk)                     # never a guessed fill
+    mk.store.con.close()
+    mk2 = maker(tmp_path, Exchange(), "live")
+    assert M.CHECK in mk2.engine.halted and mk2.engine.reserved_usd > 0
+    mk2.store.con.close()
+    assert M.main(["--db", str(tmp_path / "ml.db"), "--checked"]) == 0
+    mk3 = maker(tmp_path, Exchange(), "live")
+    assert mk3.engine.halted is None and not mk3.unknown
+
+
+def test_an_unknown_fill_on_our_market_is_matched_to_the_place_that_got_no_answer(tmp_path):
+    ex = Exchange()
+    create = ex.create_order
+    ex.create_order = lambda *a, **k: (create(*a, **k), (None, {"error": "Timeout"}))[1]
+    ex.open_orders = lambda slugs: []                                        # filled already, so not open
+    ex.positions = lambda: {}
+    look = ex.order
+    ex.order = lambda oid: dict(look(oid), side="BID", price={"value": "0.57"}, quantity="5")
+    mk = maker(tmp_path, ex, "live")
+    mk.live_fill("the-holders-own", 7, 0.5, "t2", "stream", "another-market")
+    asyncio.run(mk._do(K0, {"kind": "place", "price": 0.57, "qty": 5}))
+    ex.trade("n1", 5)
+    mk.live_fill("n1", 5, 0.57, "t1", "stream", LINK["slug"])
+    assert not fills(mk)
+    mk.settle_unknown(mk.look_for(mk.in_doubt()))
+    mk.lookup()
+    assert fills(mk) == [(0.57, 5.0, "stream")] and mk.engine.held[K0] == 5 and not mk.unknown and mk.engine.halted is None
+
+
+def test_a_reprice_without_an_answer_is_pulled_not_trusted(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    ex.modify_order = lambda oid, body: (503, {})
+    asyncio.run(mk._do(K0, {"kind": "move", "price": 0.55, "qty": 5}))
+    e = mk.engine
+    e.feeds["private"] = True
+    e.g[K0], e.us[LINK["slug"]] = (0.59, 0.61), book([(0.55, 10)], [(0.65, 10)])
+    assert e.target(K0, T) == 0.57 == e.quotes[K0].price and e.evaluate(K0, T) == {"kind": "pull"}       # it may rest at 0.55 or 0.57
+
+
+def test_books_are_forgotten_when_a_feed_drops(tmp_path):
+    mk = maker(tmp_path)
+    mk.engine.g[K0], mk.engine.us[LINK["slug"]] = (0.59, 0.61), book([(0.55, 10)], [(0.65, 10)])
+    assert mk.engine.target(K0, T) == 0.57
+    mk.conn("global", False)
+    mk.conn("global", True)
+    assert mk.engine.target(K0, T) is None and mk.engine.us
+    mk.conn("us", False)
+    assert not mk.engine.us
+
+
+def test_final_is_never_saved_before_the_fills_it_covers(tmp_path):
+    ex, mk, clock = live(tmp_path)
+    ex.trade("n1", 5)
+    fill = mk.store.fill
+
+    def full(*a, **k):
+        raise sqlite3.OperationalError("database or disk is full")
+    mk.store.fill = full
+    mk.lookup()                                                              # only the fill's own write is refused
+    assert mk.store.unconfirmed_orders("live") and [f.__name__ for f, _, _ in mk.unsaved] == ["full", "order"]
+    mk.unsaved[0] = (fill, *mk.unsaved[0][1:])
+    assert mk.flush_unsaved() and fills(mk) == [(0.57, 5.0, "lookup")] and not mk.store.unconfirmed_orders("live")

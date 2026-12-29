@@ -38,7 +38,9 @@ Fills: shadow uses mm_sim's queue model (join behind the size shown at our price
 queue, all at once on a trade through it). Live takes the exchange's: the private order stream for speed, and a lookup of
 each resting order every LOOKUP_S as the truth (cumQuantity). Every live order keeps a record (Order, ml_orders) after its quote
 is gone, and is looked up until the exchange calls it final, so a fill that races with a cancel or a re-price is still booked, once.
-Quoting halts if an order stays unconfirmed, or if a re-price comes back under a new order id (the docs don't say how fills are
+A place that got no answer (or whose answer we died before saving) is looked for by side, price and size, and its match isn't quoted until it is
+found, or ruled out by our position there; if neither works, quoting halts until a person has looked (--checked). tests/mm_crash.py kills the
+bot at every request and every database write to check all of this. Quoting halts if an order stays unconfirmed, or if a re-price comes back under a new order id (the docs don't say how fills are
 counted then). Settlement from Polymarket US's own settlement price.
 """
 
@@ -75,8 +77,13 @@ LOOKUP_GAP_S = 0.2                 # between lookups: at most 5 a second out of 
 LOOKUP_BATCH = 15
 UNCONFIRMED = "orders not confirmed"
 UNSAVED = "can't save orders"
+CHECK = "check the account"
 EXPIRE_S = 600.0                   # every resting order expires 10 min after it was placed or last moved
-ORPHAN_S = 600.0                   # a place with no answer: look for it among open orders this long
+ORPHAN_S = 600.0                   # a fill on an id we don't know is kept this long
+ARRIVE_S = 30.0                    # a place with no answer that isn't open and left no trace in our position: written off after this long
+SURE_S = 10.0                      # ... and only if every look says so for this long (positions may trail fills)
+TOO_OLD_S = 3600.0                 # ... but one this old when first looked at can't be ruled out: a person checks it
+STOP_S = 25.0                      # at the end, keep cancelling and asking this long
 FILL_TYPES = ("EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL")
 FINAL = ("ORDER_STATE_FILLED", "ORDER_STATE_CANCELED", "ORDER_STATE_REJECTED", "ORDER_STATE_EXPIRED")
 SCHEMA = """
@@ -184,6 +191,7 @@ class Quote:
     filled: float = 0                  # shares filled on this order id so far (modify's quantity counts them)
     queue: float = 0.0                 # shadow only: contracts ahead of us
     ts: float = 0.0
+    unsure: bool = False               # a re-price got no answer: it may rest at either price, so it must be pulled
 
 
 @dataclass
@@ -196,9 +204,35 @@ class Order:
     booked: float = 0.0
     paid: float = 0.0                  # booked contracts x their price on the long book
     streamed: float = 0.0
+    total: float = math.inf            # contracts it may fill in all (unknown for one an earlier run left)
+    px: float = 1.0                    # the most a contract of it can cost
+    hold: bool = False                 # may rest though we don't quote it (a place or re-price without an answer): its match waits until it is final
     checked: float = -math.inf         # last lookup
     closed: float | None = None        # when it was first seen without a quote
     final: float | None = None         # when the exchange called it final
+
+
+@dataclass
+class Unknown:
+    """A place that got no answer. It may rest, have filled, or never have arrived: nothing is quoted on its match until we know."""
+    ts: float
+    key: tuple[str, int]
+    m: dict
+    us_side: int
+    yes_px: float
+    qty: float
+    clean: bool | None = None          # what the last looks said: it never filled (True), or something there is unexplained (False)
+    since: float = 0.0                 # ... and since when they have said so
+    check: bool = False                # couldn't be explained: a person has to look (--checked)
+
+
+def took(http: int | None) -> bool:
+    return http is not None and 200 <= http < 300
+
+
+def refused(http: int | None) -> bool:
+    """The exchange looked at a request and said no. No answer, a 5xx or a timeout can mean anything."""
+    return http is not None and 400 <= http < 500 and http != 408
 
 
 class Bucket:
@@ -241,6 +275,9 @@ class Engine:
         self.by_slug: dict[str, str] = {}
         self.by_order: dict[str, tuple[str, int]] = {}
         self.pending_usd: dict[tuple[str, int], float] = {}       # two-sided: places on their way, not yet in quotes
+        self.reserved: dict[tuple[str, int], float] = {}          # live: contracts that may still fill on orders we no longer quote
+        self.reserved_usd = 0.0                                   # live: what those, and places without an answer, may cost
+        self.unknown: set[str] = set()                            # live: matches with a place that got no answer
 
     # -- state ------------------------------------------------------------------------------------
     def set_links(self, links: list[dict]) -> None:
@@ -248,7 +285,7 @@ class Engine:
         self.by_slug = {m["slug"]: m["cid"] for m in links}
 
     def resting_usd(self) -> float:
-        return sum(q.price * q.left for q in self.quotes.values()) + sum(self.pending_usd.values())
+        return sum(q.price * q.left for q in self.quotes.values()) + sum(self.pending_usd.values()) + self.reserved_usd
 
     def feeds_ok(self) -> bool:
         return all(self.feeds.values())
@@ -257,7 +294,7 @@ class Engine:
         """The price the rule wants resting for this side now, or None (no quote)."""
         cid, j = key
         m = self.links.get(cid)
-        if m is None or self.halted or not self.feeds_ok() or cid in self.blocked or now < self.paused.get(key, 0.0):
+        if m is None or self.halted or not self.feeds_ok() or cid in self.blocked or cid in self.unknown or now < self.paused.get(key, 0.0):
             return None
         bid, ask = self.g.get(key, (None, None))
         fair = valid_fair(bid, ask)
@@ -271,7 +308,7 @@ class Engine:
         state, _, us_ask = team_book(self.us.get(m["slug"]), us_side_of(m["side0"], j))
         if state != "MARKET_STATE_OPEN" or us_ask is None or t >= us_ask - EPS:
             return None
-        if self.held.get((cid, 1 - j), 0) > 0 or self.held.get(key, 0) >= self.limits.max_team:
+        if self.held.get((cid, 1 - j), 0) > 0 or self.held.get(key, 0) + self.reserved.get(key, 0) >= self.limits.max_team:
             return None
         return t
 
@@ -280,7 +317,7 @@ class Engine:
         return self.held.get(key, 0) - self.held.get((key[0], 1 - key[1]), 0)
 
     def room(self, key: tuple[str, int]) -> float:
-        return max(0.0, self.limits.max_net - self.net(key))
+        return max(0.0, self.limits.max_net - self.net(key) - self.reserved.get(key, 0))
 
     def _hedged_target(self, key: tuple[str, int], m: dict, fair: float | None) -> float | None:
         lim = self.limits
@@ -299,7 +336,7 @@ class Engine:
         """Two-sided: the request this side needs now, before the budget."""
         t, q = self.target(key, now), self.quotes.get(key)
         pull = {"kind": "pull"} if q is not None else None
-        if t is None:
+        if t is None or (q is not None and q.unsure):
             return pull
         if q is not None and q.left > 0 and abs(q.price - t) <= self.limits.band + EPS:
             return None
@@ -362,11 +399,11 @@ class Engine:
         if key in self.busy:
             return None
         want, q = self.target(key, now), self.quotes.get(key)
-        if want is None:
+        if want is None or (q is not None and q.unsure):
             if q is None:
                 return None
             return {"kind": "pull"} if self.pulls.take(now) else None
-        qty = int(min(self.limits.quote_size, self.limits.max_team - self.held.get(key, 0)))
+        qty = int(min(self.limits.quote_size, self.limits.max_team - self.held.get(key, 0) - self.reserved.get(key, 0)))
         if qty <= 0:
             return {"kind": "pull"} if q is not None and self.pulls.take(now) else None
         if q is not None and abs(q.price - want) < EPS and q.left > 0:
@@ -390,7 +427,7 @@ class Engine:
         self.pending_usd.pop(key, None)
         q = self.quotes.get(key)
         if action["kind"] == "pull":
-            if ok or (http is not None and 400 <= http < 500 and http != 429):   # a 4xx on cancel: it's gone already (429: never looked at)
+            if ok or (refused(http) and http not in (401, 403, 429)):             # refused: it's gone already (401 / 403 / 429: never looked at)
                 if q is not None:
                     self.by_order.pop(q.order_id or "", None)
                 self.quotes.pop(key, None)
@@ -405,8 +442,10 @@ class Engine:
             self.quotes[key] = q
             if q.order_id:
                 self.by_order[q.order_id] = key
-        elif http is not None and 400 <= http < 500:
+        elif refused(http):
             self.paused[key] = now + self.limits.reject_pause_s       # target() is None meanwhile, so a live quote gets pulled
+        elif action["kind"] == "move" and q is not None:
+            q.unsure = True
         if ok or (http is not None and http < 500):
             self.errors = 0
         else:
@@ -563,7 +602,31 @@ class Store:
 
     @_locked
     def our_order_ids(self, mode: str) -> set[str]:
-        return {r[0] for r in self.con.execute("SELECT DISTINCT order_id FROM ml_actions WHERE mode = ? AND order_id IS NOT NULL", (mode,))}
+        return {r[0] for r in self.con.execute("SELECT order_id FROM ml_actions WHERE mode = ? AND order_id IS NOT NULL UNION "
+                                               "SELECT order_id FROM ml_orders WHERE mode = ?", (mode, mode))}
+
+    @_locked
+    def unanswered(self, mode: str) -> dict[int, Unknown]:
+        """Places whose answer we never got or never saved (killed in between), by action row."""
+        out = {}
+        for row, ts, cid, team, slug, px, qty, status, req in self.con.execute(
+                "SELECT id, ts, cid, team, slug, price, qty, status, request FROM ml_actions WHERE mode = ? AND kind = 'place' AND "
+                "status IN ('pending', 'unanswered', 'check')", (mode,)):
+            us = 0 if json.loads(req)["side"] == "BID" else 1
+            out[row] = Unknown(ts, (cid, team), dict(cid=cid, slug=slug, side0=us if team == 0 else 1 - us, start_ts=None), us,
+                               px if us == 0 else round(1 - px, 4), qty, check=status == "check")
+        return out
+
+    @_locked
+    def checked(self) -> int:
+        with self.con:
+            return self.con.execute("UPDATE ml_actions SET status = 'checked by hand' WHERE status = 'check'").rowcount
+
+    @_locked
+    def booked_net(self, mode: str, slug: str) -> float:
+        """Contracts we hold on a market by our own log, long side +, short side -."""
+        return float(self.con.execute("SELECT COALESCE(SUM(CASE us_side WHEN 0 THEN qty ELSE -qty END), 0) FROM ml_fills WHERE mode = ? AND slug = ? "
+                                      "AND settled_ts IS NULL", (mode, slug)).fetchone()[0])
 
     @_locked
     def meta(self, k: str, v: str | None = None) -> str | None:
@@ -671,13 +734,17 @@ class Maker(ML.MmLogger):
         self.lags: list[float] = []
         self.connected = math.inf                                 # when the global socket last came up
         self.loops: list[float] = []
-        self.orphans: list[tuple[float, dict]] = []
+        self.unknown: dict[int, Unknown] = {}                     # live: places that got no answer, by action row
+        self.sending: set[asyncio.Task] = set()
         self.started = wall()
         self.orders: dict[str, Order] = {}                        # live only: every order of ours, by exchange id
         self.early: list[tuple[float, str, float, float | None, str, str | None]] = []   # stream fills on ids we don't know (yet)
         if trader is not None:
             self.orders = store.unconfirmed_orders(self.mode)
             self.seen_trades = store.trade_ids(self.mode, self.started - 86400)
+            self.unknown = store.unanswered(self.mode)
+            store.con.execute("PRAGMA synchronous=FULL")          # an order is on disk before it goes out, even if the power fails next
+            self.reserve()
 
     # mm_logger's parsers fill these buffers; the maker keeps none of it.
     def flush(self) -> None:
@@ -690,6 +757,7 @@ class Maker(ML.MmLogger):
             if feed == "global":
                 self.connected = self.wall()
         else:
+            (self.engine.g if feed == "global" else self.engine.us).clear()      # nobody tells us what changes now: wait for the new books
             self.dirty.update(self.engine.quotes)
         log.info("feed %s %s %s", feed, "up" if up else "down", note)
 
@@ -749,6 +817,8 @@ class Maker(ML.MmLogger):
     def save(self, fn: Callable, *a: Any, **kw: Any) -> Any:
         """Write now, or keep it, stop quoting and retry (flush_unsaved) until the database takes it."""
         try:
+            if self.unsaved and not self.flush_unsaved():         # in order: "final" must never be on disk before the fills it covers
+                raise sqlite3.OperationalError("earlier writes are still waiting")
             return fn(*a, **kw)
         except sqlite3.Error as exc:
             self.unsaved.append((fn, a, kw))
@@ -800,25 +870,26 @@ class Maker(ML.MmLogger):
         if a["kind"] == "place":
             http, resp = self.trader.create_order(body, idempotency_key=f"mm-{uuid.uuid4().hex}")
             oid = resp.get("id")
-            if http is None or (http >= 500) or (http == 200 and not oid):
-                self.orphans.append((self.wall(), body))       # it may rest unseen: sweep_orphans() finds and cancels it
-            return http == 200 and bool(oid), oid, http, resp, body
+            return bool(oid) and took(http), oid, http, resp, body
         if q is None or not q.order_id:
             return False, None, None, {"error": "no order id"}, body
         if a["kind"] == "move":
             a["total"] = float(body["quantity"])                  # what the exchange was told, filled shares included
             http, resp = self.trader.modify_order(q.order_id, body)
-            return http == 200, resp.get("id") or q.order_id, http, resp, body
+            return took(http), resp.get("id") or q.order_id, http, resp, body
         http, resp = self.trader.cancel_order(q.order_id, slug)
-        return http == 200, q.order_id, http, resp, body
+        return took(http), q.order_id, http, resp, body
 
     async def _do(self, key: tuple[str, int], a: dict, since: float | None = None) -> None:
         """Save the request, send it, book the answer. A place or move that can't be saved is never sent; a pull always is."""
         t0, sent = time.monotonic(), self.wall()
         m = self.engine.links.get(key[0]) or {}
         row = None
+        us = us_side_of(m.get("side0", 0), key[1])
+        before = getattr(self.engine.quotes.get(key), "order_id", None)
+        note = {} if self.trader is None or a["kind"] != "place" else dict(request=json.dumps(order_body(m.get("slug"), us, a["price"], a["qty"], sent)))
         try:
-            row = self.store.action(self.mode, sent, key, m.get("slug"), a, status="pending")
+            row = self.store.action(self.mode, sent, key, m.get("slug"), a, status="pending", **note)
         except sqlite3.Error as exc:
             self._cannot_save(exc)
             if a["kind"] != "pull":
@@ -836,18 +907,22 @@ class Maker(ML.MmLogger):
                 ok, oid, http, resp, body = await asyncio.to_thread(self._send, key, a)
         except Exception as exc:                       # a bug or transport trouble: count it as a failed send
             ok, oid, http, resp, body = False, None, None, {"error": f"{type(exc).__name__}: {exc}"}, None
-        now, before = self.wall(), getattr(self.engine.quotes.get(key), "order_id", None)      # done() changes the quote in place
+        now = self.wall()
         self.engine.done(key, a, ok, oid, http, now)
         if self.trader is not None:
-            self.after_send(key, a, ok, oid, before)
+            self.after_send(key, a, ok, oid, before, http, m)
         if self.mode == "shadow":
             if ok and a["kind"] in ("place", "move"):
                 self.engine.join_queue(key)
             elif not ok and two_sided:
                 self.engine.quotes.pop(key, None)                 # forward.py: a refused re-price leaves nothing resting
-        done = dict(order_id=oid, status="ok" if ok else "refused" if two_sided and http == 400 else "error", http=http,
+        lost = self.trader is not None and a["kind"] == "place" and not ok and not refused(http)
+        if lost and row is not None:                              # it may rest, have filled or never have arrived: settle_unknown() finds out
+            self.unknown[row] = Unknown(sent, key, m, us, a["price"] if us == 0 else round(1 - a["price"], 4), a["qty"])
+        self.reserve()
+        done = dict(order_id=oid, status="ok" if ok else "unanswered" if lost else "refused" if two_sided and http == 400 else "error", http=http,
                     latency_ms=round((sent - since if since is not None else time.monotonic() - t0) * 1000, 1),
-                    request=json.dumps(body) if body else None, response=json.dumps(resp)[:2000] if resp else None)
+                    request=json.dumps(body) if body else note.get("request"), response=json.dumps(resp)[:2000] if resp else None)
         if row is None:
             self.save(self.store.action, self.mode, sent, key, m.get("slug"), a, **done)
         else:
@@ -866,12 +941,14 @@ class Maker(ML.MmLogger):
             self.engine.halted = "stop file"
         if self.engine.halted:
             self.dirty.update(self.engine.quotes)
+        if self.trader is not None:
+            self.reserve()
         keys, self.dirty = self.dirty, set()
         if self.engine.limits.hedged:
             for key in keys:
                 self.since.setdefault(key, now)
             for key, a, since in self.engine.schedule(self.since, now):
-                asyncio.get_running_loop().create_task(self._do(key, a, since))
+                self._start(self._do(key, a, since))
             return
         for key in keys:
             a = self.engine.evaluate(key, now)
@@ -880,23 +957,56 @@ class Maker(ML.MmLogger):
                     self.dirty.add(key)                # a pull waiting for budget
                 continue
             self.engine.busy.add(key)
-            asyncio.get_running_loop().create_task(self._do(key, a))
+            self._start(self._do(key, a))
+
+    def _start(self, sending: Any) -> None:
+        t = asyncio.get_running_loop().create_task(sending)
+        self.sending.add(t)
+        t.add_done_callback(self.sending.discard)
+
+    def reserve(self) -> None:
+        """Live: contracts and dollars that orders we no longer quote, and places without an answer, may still take."""
+        if self.trader is None:
+            return
+        e, resting = self.engine, self.resting_ids()
+        e.reserved, e.reserved_usd = {}, 0.0
+        for oid, o in self.orders.items():
+            if o.final is None and oid not in resting:
+                left = max(0.0, o.total - o.booked)
+                e.reserved[o.key] = e.reserved.get(o.key, 0.0) + left
+                e.reserved_usd += (min(left, float(e.limits.quote_size)) if math.isinf(left) else left) * o.px
+        for u in self.unknown.values():
+            e.reserved_usd += u.qty * (u.yes_px if u.us_side == 0 else 1 - u.yes_px)
+        e.unknown = {u.key[0] for u in self.unknown.values()} | {o.key[0] for o in self.orders.values() if o.hold and o.final is None}
+        n = [u for u in self.unknown.values() if u.check]
+        if n and not e.halted:
+            e.halted = f"{CHECK}: {len(n)} place(s) got no answer and what we hold there isn't what we booked, first {n[0].m['slug']}; then --checked"
+            log.error(e.halted)
+            self.dirty.update(e.quotes)
 
     # -- live order stream and lookups --------------------------------------------------------------
-    def order_of(self, order_id: str | None) -> Order | None:
+    def order_of(self, order_id: str | None, m: dict | None = None) -> Order | None:
         """The record of one of our orders, made on first sight."""
         o = self.orders.get(order_id or "")
         key = self.engine.by_order.get(order_id or "")
-        if o is None and key is not None and key[0] in self.engine.links:
-            o = self.orders[order_id] = Order(key, self.engine.links[key[0]], self.wall())  # type: ignore[index]
+        m = self.engine.links.get(key[0], m) if key is not None else None
+        if o is None and key is not None and m:
+            o = self.orders[order_id] = Order(key, m, self.wall())  # type: ignore[index]
             self.save(self.store.order, order_id, self.mode, o)
         return o
 
-    def after_send(self, key: tuple[str, int], a: dict, ok: bool, oid: str | None, before: str | None) -> None:
+    def after_send(self, key: tuple[str, int], a: dict, ok: bool, oid: str | None, before: str | None, http: int | None = None,
+                   m: dict | None = None) -> None:
         """Live: square the quote with fills that arrived while the request was out, and book the ones that came before its id did."""
+        if a["kind"] == "move" and not ok and not refused(http) and before in self.orders:
+            o = self.orders[before]                               # either version may rest
+            o.total, o.px = max(o.total, a.get("total", 0.0)), max(o.px, a["price"])
+            o.hold = key not in self.engine.quotes                # filled at its old size meanwhile: the new size may still rest
         if not ok or a["kind"] == "pull" or not oid:
             return
-        o, q = self.order_of(oid), self.engine.quotes.get(key)
+        o, q = self.order_of(oid, m), self.engine.quotes.get(key)
+        if o is not None:
+            o.total, o.px = a.get("total", float(a["qty"])), a["price"]
         if a["kind"] == "move" and before is not None and oid != before:
             self.engine.halted = self.engine.halted or f"a re-price changed the order id ({before} -> {oid}): how its fills are counted is unverified"
         if o is not None and q is not None:
@@ -1036,8 +1146,8 @@ class Maker(ML.MmLogger):
         self.cancel_again(self.book_answers(self.ask(self.due())))
 
     async def _lookups(self) -> None:
-        """Beside the quoting loop, so a slow answer never holds up a re-price."""
-        swept = -1e18
+        """Beside the quoting loop, so a slow answer never holds up a re-price. Reads run in a thread, everything they change here."""
+        asked = -1e18
         while True:
             try:
                 ids = self.due()
@@ -1045,72 +1155,102 @@ class Maker(ML.MmLogger):
                 again = [(oid, slug) for oid, slug in again if oid not in self.resting_ids()]
                 if again:
                     await asyncio.to_thread(self.cancel_again, again)
-                if time.monotonic() - swept >= LOOKUP_S:
-                    swept = time.monotonic()
-                    self.check_early()
-                    if self.orphans:
-                        await asyncio.to_thread(self.sweep_orphans)
+                if time.monotonic() - asked >= (CONFIRM_S if self.unknown else LOOKUP_S):
+                    asked, now = time.monotonic(), self.wall()
+                    self.early = [e for e in self.early if now - e[0] <= ORPHAN_S]
+                    found = self.settle_unknown(await asyncio.to_thread(self.look_for, self.in_doubt()))
+                    if found:
+                        await asyncio.to_thread(self.cancel_again, found)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("order lookups")
             await asyncio.sleep(1)
 
-    def check_early(self) -> None:
-        """Fills on ids that aren't ours are the account holder's own, unless a place on that market got no answer: then stop and have it checked."""
-        now = self.wall()
-        lost = {body["marketSlug"]: ts for ts, body in self.orphans}
-        for ts, oid, qty, _, _, slug in self.early:
-            if slug in lost and ts >= lost[slug] - 5 and not self.engine.halted:
-                self.engine.halted = f"a fill of {qty:g} on unknown order {oid} while a place on {slug} has no answer: check the account"
-                log.error(self.engine.halted)
-        self.early = [e for e in self.early if now - e[0] <= ORPHAN_S]
+    def in_doubt(self) -> list[tuple[str, list[str]]]:
+        """Markets with a place that got no answer, and the ids of fills there that aren't on any order we know."""
+        slugs = sorted({u.m["slug"] for u in self.unknown.values() if not u.check})
+        return [(s, sorted({e[1] for e in self.early if e[5] == s})) for s in slugs]
+
+    def look_for(self, doubts: list[tuple[str, list[str]]]) -> list[tuple[str, list[dict], float | None]]:
+        """Reads only (worker thread): open orders on each market, orders behind the unknown fills, and our position there."""
+        out = []
+        for slug, ids in doubts:
+            seen, position = [], None                             # a read that fails: what we did see still counts, but proves nothing gone
+            try:
+                seen += [dict(o) for o in self.trader.open_orders([slug])]
+                for oid in ids:
+                    time.sleep(LOOKUP_GAP_S)
+                    seen.append(dict(self.trader.order(oid), id=oid))
+                time.sleep(LOOKUP_GAP_S)
+                pos = self.trader.positions().get(slug) or {}
+                position = ML.num(pos.get("netPositionDecimal") or pos.get("netPosition")) or 0.0
+            except Exception as exc:
+                log.warning("looking for a place without an answer on %s: %s", slug, exc)
+            out.append((slug, seen, position))
+        return out
+
+    def settle_unknown(self, facts: list[tuple[str, list[dict], float | None]]) -> list[tuple[str, str]]:
+        """Places that got no answer. An order on that market with the same side, price and size that we don't know is ours: kept on
+        record and cancelled (returned). A holder's own order matching all three would be taken too (logged). With none, once nothing of
+        ours is open there and our position is what we booked, it never filled. That proves nothing if places on both teams are in doubt (two
+        fills cancel out) or a fill there is on an order we don't know: then, or if the position differs, a person has to check."""
+        now, found = self.wall(), []
+        known = set(self.orders) | self.store.our_order_ids(self.mode) if facts else set()
+        for slug, seen, position in facts:
+            for row, u in list(self.unknown.items()):
+                if u.m["slug"] != slug or u.check:
+                    continue
+                side = "BID" if u.us_side == 0 else "ASK"
+                o = next((o for o in seen if o.get("id") and o["id"] not in known
+                          and o.get("side") in (side, f"ORDER_SIDE_{'BUY' if side == 'BID' else 'SELL'}")
+                          and abs((ML.num(o.get("price")) or -1) - u.yes_px) < EPS and abs((ML.num(o.get("quantity")) or -1) - u.qty) < EPS), None)
+                if o is not None:
+                    oid = str(o["id"])
+                    log.warning("found a place that got no answer: %s on %s", oid, slug)
+                    known.add(oid)
+                    rec = self.orders[oid] = Order(u.key, self.engine.links.get(u.key[0], u.m), u.ts, total=u.qty,
+                                                   px=u.yes_px if u.us_side == 0 else 1 - u.yes_px, hold=True)
+                    self.save(self.store.order, oid, self.mode, rec)
+                    self._settled(row, "found", oid)
+                    mine, self.early = [e for e in self.early if e[1] == oid], [e for e in self.early if e[1] != oid]
+                    for _, _, qty, px, trade_id, _ in mine:
+                        self.live_fill(oid, qty, px, trade_id, "stream")
+                    found.append((oid, slug))
+                    continue
+                if position is None or now - u.ts < ARRIVE_S or self.unsaved or any(o.final is None and o.m["slug"] == slug for o in self.orders.values()):
+                    continue
+                sides = {v.us_side for v in self.unknown.values() if v.m["slug"] == slug}
+                unclear = len(sides) > 1 or any(e[5] == slug and e[1] not in known for e in self.early) or now - u.ts > TOO_OLD_S
+                clean = not unclear and abs(position - self.store.booked_net(self.mode, slug)) < 1e-3
+                if clean != u.clean:
+                    u.clean, u.since = clean, now
+                elif now - u.since >= SURE_S and clean:
+                    self._settled(row, "not placed")
+                elif now - u.since >= SURE_S:
+                    u.check = True
+                    self.save(self.store.finish, row, status="check")
+        self.reserve()
+        return found
+
+    def _settled(self, row: int, status: str, oid: str | None = None) -> None:
+        u = self.unknown.pop(row)
+        self.save(self.store.finish, row, status=status, **({"order_id": oid} if oid else {}))
+        self.dirty.update({u.key, (u.key[0], 1 - u.key[1])})
 
     def confirm(self, seconds: float = 10.0) -> int:
-        """At the end: look up what we cancelled until it is final. Returns how many are left (the next start picks those up)."""
+        """At the end: look up what we cancelled until it is final, and look for places that got no answer. Returns how many are left (the
+        next start picks those up)."""
         end = time.monotonic() + seconds
         while True:
             for o in self.orders.values():
                 o.checked = -math.inf
             self.lookup()
-            left = sum(o.final is None for o in self.orders.values())
+            self.cancel_again(self.settle_unknown(self.look_for(self.in_doubt())))
+            left = sum(o.final is None for o in self.orders.values()) + sum(not u.check for u in self.unknown.values())
             if not left or time.monotonic() >= end:
                 return left
             time.sleep(0.5)
-
-    def sweep_orphans(self) -> int:
-        """Places that got no answer: an open order on that market with the same side, price and size that we don't know
-        is taken to be ours and cancelled. Only within ORPHAN_S of the send; a manual order matching all three in that
-        window would be cancelled too (logged)."""
-        now, keep, n = self.wall(), [], 0
-        known = set(self.engine.by_order) | self.store.our_order_ids(self.mode)
-        for ts, body in self.orphans:
-            if now - ts > ORPHAN_S:
-                continue
-            found = False
-            try:
-                for o in self.trader.open_orders([body["marketSlug"]]):
-                    same = (o.get("side") in (body["side"], f"ORDER_SIDE_{'BUY' if body['side'] == 'BID' else 'SELL'}")
-                            and abs((ML.num(o.get("price")) or -1) - float(body["price"]["value"])) < EPS
-                            and abs((ML.num(o.get("quantity")) or -1) - float(body["quantity"])) < EPS)
-                    if same and o.get("id") and o["id"] not in known:
-                        http, _ = self.trader.cancel_order(o["id"], body["marketSlug"])
-                        log.warning("cancelled an order with no answer at send: %s (http %s)", o["id"], http)
-                        found, n = True, n + 1
-                        cid = self.engine.by_slug.get(body["marketSlug"])
-                        if cid:                                   # whatever it filled before the cancel is ours: the lookups book it
-                            m = self.engine.links[cid]
-                            us = 0 if body["side"] == "BID" else 1
-                            rec = Order((cid, next(j for j in (0, 1) if us_side_of(m["side0"], j) == us)), m, now)
-                            self.save(self.store.order, o["id"], self.mode, rec)
-                            self.orders[o["id"]] = rec
-                        break
-            except Exception as exc:
-                log.warning("orphan sweep: %s", exc)
-            if not found:
-                keep.append((ts, body))
-        self.orphans = keep
-        return n
 
     def cancel_ours(self) -> int:
         """Cancel every resting order this process placed, by id (never by market)."""
@@ -1212,10 +1352,12 @@ class Maker(ML.MmLogger):
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self.trader is not None and self.sending:          # requests on their way: wait, or an order could land after we are gone
+                await asyncio.wait(self.sending, timeout=STOP_S)
             n = await asyncio.to_thread(self.cancel_ours)
             log.info("stopped: cancelled %d resting orders", n)
             if self.trader is not None:
-                left = await asyncio.to_thread(self.confirm)
+                left = await asyncio.to_thread(self.confirm, STOP_S)
                 if left:
                     log.warning("%d orders without a final answer: the next start looks them up", left)
             self.flush_unsaved()
@@ -1258,7 +1400,7 @@ def report(db: str) -> str:
             continue
         per_s = a.assign(s=a["ts"].astype(int)).groupby("s").size() if len(a) else pd.Series(dtype=int)
         kinds = ", ".join(f"{k} {n}" for k, n in a.groupby("kind").size().items())
-        errs = int((~a["status"].isin(["ok", "refused", "pending"])).sum())
+        errs = int((~a["status"].isin(["ok", "refused", "pending", "found"])).sum())
         out.append(f"{mode.upper()}: actions {len(a):,} ({kinds}; {errs} failed), peak {int(per_s.max()) if len(per_s) else 0} a second")
         if two_sided and len(a):
             w = a["latency_ms"].dropna() / 1000
@@ -1304,6 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seconds", type=float, default=3600)
     p.add_argument("--report", action="store_true")
     p.add_argument("--probe", action="store_true", help="read-only check of the private order stream and open-order reads")
+    p.add_argument("--checked", action="store_true", help="after checking the account: clear the places the bot couldn't explain")
     p.add_argument("--real-money", action="store_true", help="send the orders to Polymarket US (REAL MONEY)")
     p.add_argument("--hedged", action="store_true", help="two-sided quoting (shadow only)")
     a = p.parse_args(argv)
@@ -1312,6 +1455,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if a.report:
         print(report(a.db))
+        return 0
+    if a.checked:
+        s = Store(a.db)
+        n = s.checked()
+        print(f"{n} place(s) marked as checked; their fills, if any, are not in this log")
         return 0
     from executor import pmus_auth_from_env                # the key signs the socket handshakes; writes only via PmusTrader
     from polymarket_client import ESPORTS_SERIES, PolymarketClient
