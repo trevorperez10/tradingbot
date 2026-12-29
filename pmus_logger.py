@@ -117,6 +117,7 @@ def _numeric(df: pd.DataFrame) -> pd.DataFrame:
 
 class PmusDB:
     def __init__(self, path: str):
+        self._asked: dict[str, float] = {}                       # when each unsettled match's result was last looked up
         self.conn = sqlite3.connect(path, timeout=30)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
@@ -338,12 +339,16 @@ class PmusDB:
             "ORDER BY COALESCE(m.scored_ts, 0) LIMIT ?", (now - every_s, limit))]
 
     def awaiting_result(self, now: float, limit: int = 10) -> list[str]:
-        """Matches quiet for 10 minutes or 4h past their start, with no result yet."""
-        return [r[0] for r in self.conn.execute(
+        """Matches quiet for 10 minutes or 4h past their start, with no result yet. The ones asked about longest ago come first, so cancelled
+        matches that never get a result can't hold up the rest (they did until Dec 28 2026, once ten of them were waiting)."""
+        rows = [r[0] for r in self.conn.execute(
             "SELECT m.cid FROM pmus_matches m WHERE m.result IS NULL AND m.start_ts < ? AND (EXISTS (SELECT 1 FROM pmus_quotes q WHERE q.cid = m.cid) "
             "OR EXISTS (SELECT 1 FROM pmus_pre_quotes q WHERE q.cid = m.cid)) "
             "AND ((SELECT MAX(ts) FROM pmus_quotes q WHERE q.cid = m.cid AND q.live = 1) < ? OR m.start_ts < ?) "
-            "AND m.start_ts > ? ORDER BY m.start_ts LIMIT ?", (now - 1800, now - 600, now - 4 * 3600, now - 7 * 86400, limit))]
+            "AND m.start_ts > ? ORDER BY m.start_ts", (now - 1800, now - 600, now - 4 * 3600, now - 7 * 86400))]
+        out = sorted(rows, key=lambda c: self._asked.get(c, 0.0))[:limit]          # a stable sort: oldest match first among equals
+        self._asked = {c: self._asked[c] for c in rows if c in self._asked} | dict.fromkeys(out, now)
+        return out
 
 
 def top_quotes(event: dict[str, Any]) -> tuple[str, float | None, float | None] | None:
