@@ -48,6 +48,7 @@ class Paths:
     kalshi_ledger: str | None                # kalshi_attribution.py's attribution_positions.csv
     pmus_cash: str | None = None             # pmus_tax_ledger.py's cash-YEAR.csv (fee rebates received)
     hedged: str | None = None                # mm_live.py --hedged (shadow: sends no orders)
+    depth: str | None = None                 # depth_logger.py (global order book depth)
 
     @classmethod
     def from_env(cls) -> "Paths":
@@ -62,7 +63,8 @@ class Paths:
                    pick("TB_KALSHI_ATTRIBUTION", "/var/lib/tradingbot/tax-attribution/attribution_positions.csv",
                         str(ROOT / "tax" / "attribution" / "attribution_positions.csv")),
                    pick("TB_PMUS_CASH", "/var/lib/tradingbot/tax-pmus/cash-2026.csv", str(ROOT / "tax" / "polymarket-us" / "cash-2026.csv")),
-                   pick("TB_HEDGED_DB", "/var/lib/tradingbot/mm_hedged.db", str(ROOT / "mm_hedged.db")))
+                   pick("TB_HEDGED_DB", "/var/lib/tradingbot/mm_hedged.db", str(ROOT / "mm_hedged.db")),
+                   pick("TB_DEPTH_DB", "/var/lib/tradingbot/depth.db", str(ROOT / "depth.db")))
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -309,6 +311,13 @@ def load(paths: Paths, now: float | None = None) -> dict:
                 c = read(con, "SELECT feed, up, ts, note FROM mm_conn WHERE rowid IN (SELECT MAX(rowid) FROM mm_conn GROUP BY feed)")
                 out[f"{key}_conn"] = c.to_dict("records")
             out[f"{key}_scored"] = con.execute(f"SELECT COUNT(*) FROM {scored}").fetchone()[0] if has_table(con, scored) else None
+        finally:
+            con.close()
+    if paths.depth:
+        con = connect(paths.depth)
+        try:
+            st = read(con, "SELECT * FROM gd_status WHERE id = 1")
+            out["depth_status"] = st.iloc[0].to_dict() if len(st) else None
         finally:
             con.close()
     if paths.hedged:
@@ -647,6 +656,14 @@ def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) ->
             ts, halt = float(st["updated_ts"]), st.get("halted")
             c = component("feed", name, "stale" if halt or now - ts > STALE_S else "ok", ts, now, f"{int(st['links'] or 0)} matches, no orders sent", last_error=halt)
             comps.append(c | {"since_ts": st.get("started_ts"), "problem": f"{name} halted: {halt}" if halt else None})
+    if d["paths"].depth:
+        name, st = "Global depth log", d.get("depth_status")
+        if st is None:
+            comps.append(component("feed", name, "unknown", None, now, "no heartbeat row in the database"))
+        else:
+            ts, note = float(st["updated_ts"]), st.get("note") or None
+            c = component("feed", name, "stale" if note or now - ts > STALE_S else "ok", ts, now, f"{int(st['matches'])} matches", errors=int(st["errors"]), last_error=note)
+            comps.append(c | {"since_ts": st.get("started_ts"), "problem": f"{name} {note}" if note else None})
     # Data: the newest row actually written, not just the heartbeat.
     if d["paths"].pmus:
         st, q = d.get("pmus_status"), d.get("pmus_last_quote")
@@ -682,7 +699,7 @@ def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) ->
     comps.append(component("strategy", "Stop file", "info" if stop is not None else "unknown", None, now,
                            {True: "present: real orders halted", False: "absent", None: "can't tell from here"}[stop], required=False))
     # Services and timers (systemd). Journal lines aren't readable by the dashboard's user, so no last error from there.
-    services = SERVICES + (("mm-hedged",) if d["paths"].hedged else ())
+    services = SERVICES + (("mm-hedged",) if d["paths"].hedged else ()) + (("depth-logger",) if d["paths"].depth else ())
     if probe and units is None:
         units = systemd(list(services) + [j[0] for j in JOBS])
     for u in services:

@@ -1,0 +1,23 @@
+[Unit]
+Description=Global Polymarket order book depth for esports matches in play (depth_logger.py): read-only, no keys
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Nice=10
+User=bot
+WorkingDirectory=/opt/tradingbot
+# Running since Dec 28 2026 (user's decision). Public feed; reads mm.db for the match list. deploy.sh restarts it if it is running.
+ExecStart=/opt/tradingbot/.venv/bin/python -u depth_logger.py --seconds 86400 --db /var/lib/tradingbot/depth.db --mm-db /var/lib/tradingbot/mm.db
+Restart=always
+RestartSec=30
+KillSignal=SIGTERM
+TimeoutStopSec=60
+MemoryMax=200M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tradingbot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
