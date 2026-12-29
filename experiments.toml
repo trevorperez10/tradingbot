@@ -1094,3 +1094,165 @@ value = "61b9516f"
 start = "RULE (fixed"
 end = "END RULE"
 since = "fixed"
+
+[[experiment]]
+id = "hedged_quotes_kalshi"
+title = "Hedged quoting on Kalshi esports: the frozen two-sided rule on Kalshi's books and trades, Dec 3-15"
+markets = ["kalshi"]
+status = "fail"
+evidence = "simulated_fill"
+fixed = "2026-12-28"
+variants = 1
+summary = "FAIL (383 matches): held -2.03% +/- 0.50 (t -4.1), 30 min -1.9% (t -3.1), both halves negative, -$43 a day, both stresses negative. Same matches and settings on Polymarket US +1.8% (t 2.9). Kalshi fills start 2.9c under global and the gap is gone in 5s."
+[experiment.rule]
+path = "research/triangulation/kalshi.py"
+value = "97c75a11"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "hedged_quotes_transfer"
+title = "Why hedged quoting works in esports, and the same rule in 8 other sports priced off Kalshi (Dec 3-15)"
+markets = ["polymarket_us", "kalshi"]
+status = "not_supported"
+evidence = "simulated_fill"
+fixed = "2026-12-28"
+variants = 8
+summary = "TRANSFER: no sport passes. Tennis closest: +0.69% +/- 0.37 (t 1.8, Holm p 0.20), second half -0.3%. NHL -4.8% (t -3.0); the rest about 0 or negative. Esports priced off Kalshi +0.9% (t 1.3). WHY (real trades): 2 of 4 predictions hold: more is kept after sweeps (+2.1c, t 6.5) and on Polymarket US than Kalshi (+1.6c, t 3.8); not for quiet matches (reversed) or an unmoved leader (t 1.6)."
+[experiment.rule]
+path = "research/mechanism/why.py"
+value = "34a27069"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "tennis_two_venue_quotes"
+title = "Tennis on Polymarket US: resting bids 4c under the lower of Kalshi's and Polymarket US's price (Dec 3-15)"
+markets = ["polymarket_us", "kalshi"]
+status = "lead"
+evidence = "simulated_fill"
+fixed = "2026-12-28"
+variants = 80
+summary = "INCONCLUSIVE (404 later matches): held +1.27% +/- 1.36 (t 0.9), 30 min +0.6%, halves +3.4 / -0.4%, $16 a day, vs +5.3% (t 3.3) on the matches it was picked on. Value 5s after a fill +2.0% (t 5.9), then it fades. Prices 60s old lose 3.4%."
+[experiment.rule]
+path = "research/tennis_edge/tennis_study.py"
+value = "24d0213c"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "esports_quote_timing"
+title = "Three stand-aside filters for the esports hedged quotes: thin book, venues apart, just after a jump"
+markets = ["polymarket_us", "polymarket_global"]
+status = "pass"
+evidence = "simulated_fill"
+fixed = "2026-12-28"
+variants = 24
+summary = "On 292 later matches, 30-min value vs the base rule: A (pull when the US book is under half its usual size) +1.02 points (t 2.5, Holm p 0.020) PASS; C (pause 2s after a 2c+ jump) +1.33 (t 2.1, p 0.036) PASS; B (venues within 2c) +0.38 (t 0.5) FAIL. Held +3.3% / +3.5% vs +2.5%; dollars a day about the same ($38 / $34 vs $33). Simulated fills; the frozen strategy is unchanged."
+[experiment.rule]
+path = "research/tennis_edge/timing_study.py"
+value = "57864b01"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "tennis_other_truths"
+title = "Tennis: order patterns, jump timing, player ratings and set-winner prices as better ground truth"
+markets = ["kalshi", "polymarket_us"]
+status = "descriptive"
+evidence = "historical_backtest"
+variants = 75
+summary = "No trade found. 18 order patterns together forecast 0.6-0.9c against ~2.5c cost. Ratings from 73,698 matches add nothing to the pre-match price (t 0.3; betting on them loses 3-4c). Set-1 prices add nothing. Jumps are predictable in time (5% vs 19-35% in 5s) but not in direction; quoting only in calm moments reaches break-even."
+
+[[experiment]]
+id = "hedged_quotes_pause_forward"
+title = "Hedged quoting with a 2s pause after a jump, forward: matches from Dec 29 2026 (frozen)"
+markets = ["polymarket_us"]
+status = "collecting"
+evidence = "simulated_fill"
+fixed = "2026-12-28"
+variants = 1
+summary = "One look at 300 matches (or Jan 31 2027, at least 150): the pause's return minus the base's, 5 min t >= 2, 30 min and result > 0. No matches yet."
+notes = "Filter C of esports_quote_timing, chosen among about 24. 5-min value is the main measure because it needs ~120 matches to reach t 2; 30 min needs ~570 and the result ~940. The simulator's source is hashed in tests/test_pause_forward.py."
+[experiment.rule]
+path = "research/tennis_edge/pause_forward.py"
+value = "3db51cdf"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "rebalance_front_run"
+title = "Trading ahead of 60/40 rebalancing (Harvey, Mazzoleni & Melone), stocks vs 10-year Treasuries"
+markets = ["us_equities", "us_treasuries"]
+status = "fail"
+evidence = "historical_backtest"
+fixed = "2026-12-28"
+verdict_date = "2026-12-28"
+variants = 1
+summary = "FAIL, by a hair on the fixed bar (95% upper bound 4.98% vs 5%), nowhere near a pass. Mar 20 2023 - Dec 24 2026 (947 days), 1 bp: +0.8% a year +/- 2.6 (t 0.3, Sharpe 0.14), halves +3.7 / -2.2%, 3 bp -0.8%, next open +2.1%. The paper's sample reproduced: +10.2% a year, Sharpe 1.12 before costs (paper 10.20%, 1.11)."
+notes = "Drop from the paper's sample 8.5 points a year (t 2.7; 1.8 without the 2008-09 and Mar 2020 crises); lower than every 947-day stretch in 1997-2023. Since Feb 2025 -2.4% +/- 4.1. With a yield-based bond price instead of IEF +2.2% (t 0.8, upper 6.6%: would read inconclusive). The old edge also needed trading at the close: next open Sharpe 0.47."
+[experiment.rule]
+path = "research/rebalance/study.py"
+value = "e58debb1"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "volatility_premium_timing"
+title = "Timing the volatility premium with VIX products (The Volatility Edge, version 4)"
+markets = ["us_equities"]
+status = "fail"
+evidence = "historical_backtest"
+fixed = "2026-12-28"
+verdict_date = "2026-12-28"
+variants = 1
+summary = "FAIL (alpha below 0). Jun 2 2025 - Dec 24 2026 (395 days), SVXY / VXX, 5 bp: +1.6% a year +/- 8.0 (t 0.2, Sharpe 0.13), alpha -6.8% (t -0.9), beta 0.50, 20 bp -0.2%; SPY +16.8% a year. The paper's sample reproduced: 15.7% a year, Sharpe 0.98, worst drop -31.5% (paper 16.3%, 1.00, -31.0%)."
+notes = "Short period: about 10% of earlier 395-day stretches returned this little and 6% had an alpha this low, so it doesn't prove the edge is dead (drop 14 points a year, t 1.6). Always short (+9.9%) beat every timed version. One day late +7.8% is noise. In the paper's sample the edge over stocks leaned on 2008 and Mar 2020."
+[experiment.rule]
+path = "research/volpremium/study.py"
+value = "39306455"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "cef_discounts"
+title = "Buying closed-end funds at unusually wide discounts to NAV"
+markets = ["us_equities"]
+status = "lead"
+evidence = "historical_backtest"
+fixed = "2026-12-28"
+verdict_date = "2026-12-28"
+variants = 20
+summary = "PASS by its rule, recorded as a LEAD (surviving funds only). Jan 2012 - Dec 24 2026, 180 months, after costs: +4.06% a year +/- 0.98 against the funds' own NAVs (t 2.6 against the 1.5% bar), +2.80% +/- 1.08 against holding every fund (t 2.6); both halves, double cost and 5 days late positive. But no gain over index funds: alpha +0.5% (t 0.3) to SPY, LQD, HYG, MUB and EEM; +10.7% a year vs SPY +14.6%."
+notes = "Post-verdict checks: five impossible fund-months (split errors) were never held. Waiting 5 days halves the edge (+2.2% / +1.3%). SEC Form N-CEN 2018-2026: wide-discount funds gained 5.5% in the test's funds, 4.7% in funds that later vanished, 4.2% in all, so the edge is about a quarter smaller with every fund; final payouts at NAV are not counted. Real spreads were not measured (0.35% a dollar charged; break-even 0.85-0.90%)."
+[experiment.rule]
+path = "research/cef/study.py"
+value = "0341989d"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "cs2_ratings"
+title = "CS2 team ratings from past results against Kalshi's pre-match price"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+fixed = "2026-12-28"
+verdict_date = "2026-12-28"
+variants = 1
+summary = "NOT SUPPORTED. Oct 1 - Dec 27 2026, 2,225 matches: ratings saved 0.00055 +/- 0.00044 of log loss over the price alone (t 1.2, bar 2); 620 bets -0.6% +/- 1.9 (t -0.3), halves +2.3 / -3.9%. Accuracy: price 66.0%, ratings 63.5%; Brier 0.2116 vs 0.2218."
+notes = "The rating's settings were picked from 32 on Jul - Sep results only (log loss 0.6464 against 0.6931 for a coin), never on prices. 489 of the 620 bets were also made without the ratings (the fit thought favourites were too cheap; later they were not). Post hoc: ratings carry weight where the spread is over 2c (t 2.4) and for teams with under 20 games (t 2.3), none otherwise; the wider spread costs more than that. Map picks, rosters and player form were not tested. Can miss a true edge under about 5% a bet."
+[experiment.rule]
+path = "research/cs2_ratings/study.py"
+value = "1bae160d"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
