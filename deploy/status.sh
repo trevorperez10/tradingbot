@@ -28,8 +28,10 @@ ssh "$TARGET" "set -e
            ORDER BY created_ts DESC LIMIT 5;\" 2>/dev/null || true
   echo; echo \"POLYMARKET US REAL MONEY: \$( [ -f /etc/tradingbot/pmus.env ] && echo ON || echo off )\$( [ -f /var/lib/tradingbot/PMUS_STOP ] && echo ', PMUS_STOP file present' )\"
   echo \"MAKER PILOT: service \$(systemctl is-active mm-live 2>/dev/null), real money \$( [ -f /etc/tradingbot/mm-live.env ] && echo ON || echo off )\$( [ -f /var/lib/tradingbot/MM_STOP ] && echo ', MM_STOP file present' )\"
+  echo \"HEDGED QUOTING SHADOW: service \$(systemctl is-active mm-hedged 2>/dev/null)\"; [ -f /var/lib/tradingbot/mm_hedged.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python mm_live.py --db /var/lib/tradingbot/mm_hedged.db --report) || true
   echo; echo 'POLYMARKET US LOG'; [ -f /var/lib/tradingbot/pmus.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python pmus_trader.py --report --db /var/lib/tradingbot/pmus.db) || echo 'not started'
   echo; echo 'RESTING-ORDER (MAKER) TEST LOG'; [ -f /var/lib/tradingbot/mm.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python mm_logger.py --report --db /var/lib/tradingbot/mm.db) || echo 'not started'
+  echo; [ -f /var/lib/tradingbot/depth.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python depth_logger.py --report --db /var/lib/tradingbot/depth.db) || echo 'Global depth log: not started'
   echo; echo 'KALSHI-ANCHORED MAKER TEST'; [ -f /var/lib/tradingbot/mmk.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python mmk_logger.py --report --db /var/lib/tradingbot/mmk.db && sudo -u bot .venv/bin/python mmk_sim.py --db /var/lib/tradingbot/mmk.db | tail -2) || echo 'not started'
   echo; echo 'KALSHI + POLYMARKET US ARBITRAGE LOG'; [ -f /var/lib/tradingbot/arb.db ] && (cd /opt/tradingbot && sudo -u bot .venv/bin/python arb_logger.py --report --db /var/lib/tradingbot/arb.db) || echo 'not started'
   echo; df -h /var/lib/tradingbot | tail -1; ls -lh /var/lib/tradingbot/lag_trades.db"

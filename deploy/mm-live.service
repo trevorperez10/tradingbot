@@ -17,7 +17,7 @@ Restart=always
 RestartSec=30
 # SIGTERM -> mm_live cancels each of its resting orders by id before exiting.
 KillSignal=SIGTERM
-TimeoutStopSec=60
+TimeoutStopSec=120
 MemoryMax=300M
 NoNewPrivileges=true
 ProtectSystem=strict

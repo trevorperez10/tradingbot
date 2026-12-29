@@ -43,6 +43,8 @@ deploy/pull_db.sh root@HOST                                             # snapsh
 .venv/bin/python mm_sim.py --db mm.db --pmus-db pmus.db                 # resting-order test: cell table + fixed verdict
 .venv/bin/python mm_forward.py --db mm.db --pmus-db pmus.db             # maker forward check on 30-min markouts (read-only)
 .venv/bin/python mm_live.py --db mm_live.db --pmus-db pmus.db           # maker pilot, SHADOW (server: mm-live.service, installed, not enabled)
+.venv/bin/python mm_live.py --hedged --db mm_hedged.db --pmus-db pmus.db   # two-sided hedged quoting, SHADOW only (refuses --real-money)
+.venv/bin/python depth_logger.py --report --db depth.db                   # global order book depth log (server: depth-logger)
 .venv/bin/python mm_live.py --db mm_live.db --report                    # maker pilot: actions, request rate, fills, P&L by mode
 .venv/bin/python mmk_logger.py --report --db mmk.db                     # Kalshi-anchored maker log (server: mmk-logger)
 .venv/bin/python mmk_sim.py --db mmk.db                                 # Kalshi-anchored maker test: cells + fixed verdict
@@ -216,7 +218,8 @@ Assumes Pinnacle moves slowly, so only Kalshi is polled quickly.
 
 ## Web dashboard (webapi/, web/; since Dec 7 2026)
 
-A second, faster dashboard beside Streamlit. Only the Overview page exists so far; the other nav items are placeholders.
+A second, faster dashboard beside Streamlit. Overview, Research and Shadow Test exist; the other nav items are placeholders.
+Build on the laptop with `arch -x86_64 npm run build` (its node_modules are x64).
 - `webapi/data.py` reads the databases **read-only** (`mode=ro` + `PRAGMA query_only`) with small direct queries (no
   `load_pmus` / `mm_sim` loaders; ~0.7s for the overview). `webapi/app.py` (FastAPI) has GET routes only:
   `/api/overview?range=today|7d|30d|90d|all` (15s cache) and the built app (`web/dist`) with an SPA fallback.
@@ -374,6 +377,21 @@ esports-only (no Kalshi tennis linking). 90 days (Aug 10 - Nov 8 2026): 5,822 ma
 - Picked wallets beat the field by ~9-10 points per fold, but they are negative **before** costs: about -1.3% to -2.3%
   on average (3 and 6 folds), and -2.2% to -3.5% after. Only 2 of 6 folds are positive, and none is significant.
 - Conclusion: no copyable edge in Polymarket tennis, even before fees.
+
+Consistent tennis winners (Dec 15 2026; `research/tennis_wallets.py load DB OUT` / `run OUT`, selection rule in its docstring,
+hash a7cb4a83, fixed before any P&L; `tennis_wallet_profiles.py`, `tennis_wallet_copy.py` descriptive; reports in
+`/var/tmp/tennis_wallets`; DB = unpacked `archive/copytrade_tennis.db.gz`). Selected on the first 60% of matches (60+ matches, t >= 3 by
+match and by day, 70% of weeks up, top 3 matches <= 25%), checked on the last 40%:
+- **They persist, but most earn almost nothing.** 200 of 2,243 active wallets; 98% of 195 were positive later (others 44%). 177 are
+  snipers (95c+ in the last 30 min): +0.03% of volume (t 0.4), one loss wipes out hundreds of wins.
+- 15 fast in-play takers: +3.8% later (t 7.7; +3.0% after a 0.03 fee). They buy within seconds of a move (price already 1-2c
+  their way) and it runs +1-1.5c more within 5-60s. Nine of them look like one operator (overlapping trades) and nearly stopped in the
+  check period. Biggest: thestingsnake ($161k then $133k). **Not copyable:** 10-60s later -0.5% to -0.8% before fees in the first
+  period, +2.2% (t 2.8) in the second but +0.2-0.9% +/- 2 at $10 a copy after fees.
+- Makers (0xD9E0AA..., NM-UAT): resting orders ~2h to the end, both teams, 8% net held, ~20 fills a match, price 1c+ worse before
+  the fill and +0.2-0.6c better after. +0.5-0.8% of volume; 219 other active makers made +0.3% (t 0.3), so it isn't the style alone.
+- Lead only: bahn-cuon-baby, tiny pre-match favourite bets held to the result ($8-17), beat the closing price by +1.14% +/- 0.31 in
+  the check period (held +6.1% +/- 2.8). The one slow style; one wallet of 18, and the source of its prices is unknown.
 
 What the profitable esports wallets actually do (90d; scripts in `research/`, each takes a scratch dir holding the
 parquet files `load.py` writes):
@@ -690,6 +708,157 @@ Forward test of the backtest above, against every ask rather than only the ones 
   seen, Nov 2026). `kalshi_client.market_result()` stores them as `"scalar:<value>"` and `result_payout()` turns any
   stored result into dollars a contract; paper (`settle_live_trades`, `won` NULL, shown "void"), shadow and live
   orders all settle at that value. Before Nov 20 2026 they were left open forever. Every-ask grading keeps only yes/no.
+
+## Order flow study (research only; Dec 26 2026)
+
+Do order-book / order-flow signals predict prices, and is anything left after costs? **Prediction yes, trading NOT SUPPORTED.** Report:
+`reports/Order flow alpha in prediction markets.md`. Code `research/orderflow/` (`flow.py` features + queue model, `build.py` tables,
+`study.py` rule 7a4f5a3c, `sweeps.py` 33fa0dfc, `cats.py` eb9a9d3f, `lead.py` / `extras.py` / `large_orders.py` / `maker_check.py` / `classic.py`
+descriptive, `fetch_kalshi.py`). Data `/var/tmp/orderflow` (macOS cleans it; the source is `archive/mmk.db.gz` + server mm.db).
+- Best-price imbalance predicts 60s (test t 13.8 US, 7.2 Kalshi) at 0.09-0.15c per SD vs ~2c to cross. OFI explains ~20% of the same
+  minute's move and ~0.02% of the next. The other venue's price is the strongest signal; OFI adds almost nothing to static imbalance.
+- Depth halving with no trade precedes the price: +0.09c in 5s, +0.15c in 60s (t 13-20), both venues. Useful only to cancel orders.
+- 93% of large displayed orders are pulled, 43% within 2s; price moves toward them (+0.32c), so don't filter or fade them.
+- Joining the best price for 30s loses 2.7-3.1% (filled as price falls through); real makers' +0.56c comes from sweeps. Resting 1-5c behind
+  and fading sweeps lose too. Kalshi taker pick +2.3% +/- 2.6, held -6.9%: fail.
+- Kalshi outside sport: no trade-flow signal at 1-60 min (449 random events).
+- **Lead only (post hoc):** esports, global price + US book, model fitted Dec 7-15, +2.86% +/- 0.90 (t 3.2) at the full fee on 287 later matches,
+  gap alone +1.5% +/- 1.3; 1c worse +0.7%; median fill 0.3 contracts, ~$3 a day. Proposed next: a frozen forward test on `mm.db`, no orders.
+- Kalshi has no historical book depth; `/markets/trades` runs ~4 pages/s with 4 threads (public budget 600 tokens, 50 a call).
+
+## Hedged quoting (research/triangulation/; Dec 26 2026; simulated fills, nothing sends orders)
+
+Bids on BOTH teams on Polymarket US esports, 3c under global's mid. **PASS on its frozen rule**; the best-supported strategy so far, but no real
+resting order has tested the fills. Report: `reports/Consolidated research and hedged quoting strategy.md` (ranks every inefficiency found).
+- `net.py` two-sided simulator (mm_sim's queue model; `strict` = fills capped at the size traded, post-only judged on arrival), `study.py` rule 3d76c09e,
+  `strict.py`, `attack.py` (stress, stale-price placebos, Dec 2-6 replication), `budget.py` (one request budget for all matches), `limits.py`,
+  `forward.py` rule b934ef8e; `makers.py` / `state.py` descriptive; `fetch.py` / `table.py` / `explore.py` three-venue taker idea (no use in play).
+  Data `/var/tmp/orderflow/esports` (from Dec 7), `/var/tmp/tri/first` (Dec 2-6), both from `research/pmus_reversal_fetch.py HOST OUT [START END]`.
+- Test Dec 13-26 (373 matches): held +2.46% +/- 0.60 (t 4.1), $36/day at 10 a quote and 20 net; strict + 15 requests/s +2.6% (t 4.1). Dec 2-6 (320 matches):
+  +2.2% +/- 1.0 (t 2.3), 30-min only +1.3% (t 1.2). 1s delay +2.4% / +1.5%. Quoting off a 60s old price loses 1.4-2.6%.
+- 92% of contracts end up paired (each pair pays $1): that is why the error is 0.6 points vs ~5 for the one-sided maker tests that failed.
+- Unbudgeted it wants up to 177 requests in a second (limit 25). A latest-wins queue with price cuts first works at 8-15 a second.
+- 4c looked better in both sets; 3c stays (frozen). Capital ~$300 at this size.
+- **Forward test:** matches from 2026-12-28 00:00 UTC, one look at 300 matches with a fill. Needs `mm-logger` running (~0.5 GB a day with pmus.db).
+- **Two-sided shadow, built Dec 27 2026 (`mm_live.py --hedged`, limits `HEDGED`, own DB `mm_hedged.db`; `deploy/mm-hedged.service`).** Refuses real money. One
+  shared budget of 12 requests a second plus a burst of 6, pulls and price cuts first, newest price wins; every request saved as `pending` before it is sent (can't save = not sent, except pulls);
+  quotes only while pmus.db says the match is live. `research/triangulation/replay.py first|test` runs recorded data through the live engine: +2.4% / +2.6% against
+  budget.py's +1.9% / +2.6%, contracts by match correlate 0.99, waits under 0.25s. Server check: 70s with upcoming matches treated as live, 10 quotes, 0 errors,
+  ~21 ms from global's change to our request.
+- **Shadow running on the server since Dec 28 2026 02:38 UTC** (user's decision; service `mm-hedged`, `/var/lib/tradingbot/mm_hedged.db`, no orders). It answers one question: do we keep
+  up in live matches? The profit verdict stays with `forward.py` (which still simulates 15 a second). Dashboard: http://localhost:8502/#/hedged (`/api/hedged`, `webapi/hedged.py`).
+  - Request cap: 15 a second with a burst of 15 let 29 through in one second on recorded matches (limit 25 for our whole address; another docs page says 20). 12 + 6 = at most 18, same
+    simulated return (+2.65% vs +2.64%), slowest 1% of waits 0.36s on the worst day. The rulebook (5.3(c), Apr 2026) bans "excessive messaging" without a number; we'd send ~36,000 requests
+    a day (~60 a fill): ask Polymarket US in writing before any real pilot.
+  - Fixed Dec 28: a feed marked down after 20 quiet seconds never came back until the match list changed (`Maker.heard`).
+- **Live fill tracking rebuilt Dec 27 2026 (live path only, never run against the exchange).** Before, a fill racing with a cancel, a re-price or the answer to a place was lost, and one
+  seen by both the stream and a lookup could count twice. Now every live order has a record (`Order`, table `ml_orders`) that outlives its quote; stream and lookup totals are compared with
+  what is booked, and it is looked up until final, across restarts. Halts: an order unconfirmed for 2 min, a re-price that returns a new id.
+  Shadow replay of Dec 2-6 identical before and after (11,592 rows), so the server's copy wasn't updated.
+  - Docs (Dec 27): modify's answer is an empty acknowledgement and quantity is the total incl. filled; whether the id stays, and how fills then count, isn't stated. Modifies done as cancel/replace can
+    be rejected for a 5s "Order Processing Max Delay Exceeded". Both need a first real order to settle.
+- **Crash-tested Dec 28 2026 (live path; `tests/mm_crash.py`, sample in `tests/test_mm_crash.py`).** The real `Maker.run()` in simulated time against a fake exchange, killed at every request and database write, with
+  lost / silent / refused answers, dropped feeds, a full disk and stops, then restarted. With the same harness the old code failed 455 of 4,304 runs: lost a fill, left an order resting, doubled up, passed a cap or used an old price. Now 0 of 8,608.
+  - Fixed: places whose answer was lost, or that we died before saving, are looked for across restarts, and their match isn't quoted meanwhile; an unanswered re-price is pulled; contracts on orders no longer quoted
+    count against the caps; stopping waits for requests on their way; books are cleared when a feed drops; saved writes keep their order.
+  - ~2% of the crash runs end in "check the account": quoting halts, across restarts, until `mm_live.py --db X --checked` after looking by hand. It never books a guessed fill. A net position of 0 proves nothing if places on both
+    teams are in doubt (they cancel out).
+  - The fake exchange follows the docs, not observed behaviour, so a first real order is still needed. Shadow is unchanged (replay of 373 matches: same 8,346 fills and 503,052 requests) except that it now waits for new
+    books after a reconnect. On the server since Dec 28 2026 20:51 UTC (`mm-hedged` only; old file `/var/tmp/mm_live.before-dec28.py` there).
+  - Run: `arch -x86_64 .venv/bin/python tests/mm_crash.py --jobs 4 --first 200` (~1 min a seed; fresh seeds find more than repeats).
+- **Same rule on Kalshi esports: FAIL (Dec 28 2026; `research/triangulation/kalshi.py fetch|check|run`, hash in the registry; report and data `/var/tmp/kalshi_hedged`).** YES bids on each team's own
+  Kalshi market, 3c under global, Dec 3-15, 484 matches: held -2.03% +/- 0.50 (t -4.1, 383 matches), 30 min -1.9%, halves -3.5 / -0.9%, -$43 a day; 1s delay -2.4%, only trades past us -2.4%, 2c and 4c
+  also lose. 91% paired, but pairs earned $623 and leftovers lost $1,140.
+  - Why (`kalshi_why.py`, descriptive): fills start 2.9c under global on Kalshi and 3.0c on Polymarket US; 5s later 0.1c dearer than global vs still 1.2c under. Whoever sells to us on Kalshi is
+    ahead of global's price. Control: Polymarket US on the same matches and settings +1.8% +/- 0.6 (t 2.9), so the simulator isn't the reason.
+  - Limits: books ~1.2s apart, best level only. Valorant +2.9% (57 matches, t 2.4) is one of three splits, not a lead. Don't build Kalshi quoting or faster Kalshi recording for this.
+- **Why it works, and does it transfer? (Dec 28 2026; `research/mechanism/why.py build|run OUT`, rule hash in the registry; `extras.py` descriptive; data and `report.txt` in `/var/tmp/mechanism`).**
+  **TRANSFER NOT SUPPORTED: no other sport passes.** Same frozen two-sided rule on Polymarket US priced off Kalshi, Dec 3-15, no request limit:
+  - Tennis +0.69% +/- 0.37 (t 1.8, Holm p 0.20, 1,150 matches, halves +1.8 / -0.3%, $28/day); men's college basketball -0.2%, NBA -0.4%, soccer -0.7%, women's college -1.3%, NHL -4.8%
+    (t -3.0). NFL +1.4% (26 games) and college football -0.3% (19) are too few. Control: esports priced off Kalshi +0.9% (t 1.3), so the leader's price matters.
+  - Why, on real esports trades 3-15c under global (no fill model; 5-min value). Supported: more is kept after an order that swept 2+ prices (+3.95c vs +1.88c, t 6.5) and on Polymarket US
+    than on Kalshi in the same matches (+3.4c vs +1.8c, t 3.8). Not supported: quiet matches (they keep LESS, +2.0c vs +3.6c) and "global hadn't just fallen" (+0.7c, t 1.6).
+  - Caution: on those real trades +3.46c at 5 min is +0.21c +/- 1.13 at the result. A few big CS2 matches cause much of it (at most 500 contracts a match: +2.5c, t 2.9). The strategy's own
+    simulated fills don't fade (result minus 5-min value +0.1% +/- 0.8 / +0.1% +/- 0.6).
+  - Real trades 3-15c under Kalshi keep +1.4 to +3.8c after 5 min in every sport, yet resting 3c under Kalshi doesn't pay: that average picks good moments with hindsight.
+    Value every trade that reaches a bid 3c under at the bid's own price (the honest version) and tennis keeps +0.8c, men's college basketball +1.4c, NHL -4.7c.
+  - Leads only: tennis (Challenger +1.4%, t 2.4, one of five splits), which would need a new rule on new data. The Kalshi books were read ~1s apart.
+- **Adversarial audit (Dec 27 2026; `research/hedge_audit/`, fill-ladder rule 61b9516f; report `reports/Hedged quoting adversarial audit.md`):** ROBUST TO THE FILL MODEL by its rule, real
+  fills still unproven. 693 matches: base +2.67% +/- 0.56, always last in line +2.5%, only trades past our price +2.6% (t 4.0), 2c+ past it +2.4% (t 2.7); with 15 requests/s and 1s:
+  +1.2% (t 2.2, ~$18/day) and +0.7% (t 0.9). 5s reaction +0.6%.
+  - Bought 3.2c under global, global falls 2.1c in a minute (random moments 0), ~1.3c a contract is left. Pairs +$946, unpaired -$224; 81% of opened contracts pair (median 7 min), 37% of
+    pairs cost $1+. Pairing cuts the noise, it doesn't create the profit. Market making, not arbitrage.
+  - Global and US are equally accurate here (Brier 0.1788 / 0.1789) and neither simply leads; a 2c+ disagreement resolves 1.9c +/- 0.9 toward global.
+  - ~10% of global's updates reach the logger > 0.25s late (US 0.4%). CS2 +1.3% vs +5.3% for Dota 2 / Valorant (descriptive). Global's depth isn't logged.
+- **Global order book depth, recording since Dec 28 2026 07:25 UTC** (`depth_logger.py`, service `depth-logger`, `/var/lib/tradingbot/depth.db`; public feed, no keys, no orders). Every size change at every
+  price on global for esports matches from 10 min before the start to 4h after, team 0's token only (team 1 is its mirror). `book_at(con, tok, ts_ms)` rebuilds the book, None while the socket was down.
+  Question it is for: does size behind global's best price warn of a move before it hits our bids? No study or rule written yet: fix the rule before looking.
+  - Checked live: best prices equalled the exchange's on 2,959 of 2,959 changes, 0 sequence gaps. Pauses itself under 5 GB free. Its own service, so `mm-logger` (the forward test's data) is untouched.
+  - Changes carry `epoch` / `seq` (contiguous per token), so a missed message shows up in `gd_status.gaps`.
+- Survivorship trap hit here: marking fills only while global is 5-95c drops decided matches (mostly losers). Mark at any level, then the result.
+- Live on Dec 26: paper hold +3.2% +/- 2.5 (734 matches; +0.9% at the full fee), real stage 2 +$56.60 (+4.3% +/- 4.0, 774 matches).
+
+## Tennis edge study (research/tennis_edge/; Dec 28 2026; research only, simulated fills)
+
+Is there any workable tennis strategy? **Nothing proven; one lead (INCONCLUSIVE by its own rule).** Data: Kalshi + Polymarket US, Dec 3-15 (`data.py`, 1,802 markets, split at Dec 9 00:00 UTC before
+exploring), plus Kalshi quotes Nov 14-25 (594 markets, `slow.py`). Outputs `/var/tmp/tennis_edge`.
+- **The lead** (`tennis_study.py`, rule frozen, hash in the registry): in play, bid for both players 4c under the LOWER of the two venues' mids while they agree within 1c. Picked from ~80 designs on the first
+  half (+5.3%, t 3.3, 402 matches); **later matches +1.27% +/- 1.36 (t 0.9, 404 matches), 30 min +0.6%, halves +3.4 / -0.4%, $16/day** at 10 a quote. 5s after a fill +2.0% (t 5.9), then it fades.
+  Old prices (60s) lose 3.4%. 3c: -0.4%; 5c: +3.2% (t 1.6, not the rule). At ~62 matches a day, a true +2% needs about 2 weeks to reach t 2 and 4 weeks for t 3; +1.3% about 9 weeks for t 3.
+  All of these matches are now used up: the next step can only be a new recording (nothing records tennis since Dec 15).
+- **Trap:** buying on Kalshi within 0.3s of a Polymarket US jump looks like +3-20% (t 20-40). It is our ~1s Kalshi polling: the gap is gone 1.5s later (1-7% fill). Exact Kalshi trade times
+  (`tape.py`, `lead.py`) show both venues move together. Never test a sub-2s taker idea on `mk_k`.
+- Buying on Polymarket US when Kalshi looks higher loses 2-6% at every gap. Joining the best bid loses 0.2-1.4%, with or without book imbalance.
+- Slow signals, both samples: favourites, comebacks, pre-match favourites who trail, momentum, reversals. None beats its ~1.8c cost. 5-min momentum after 10c+ moves is real but only +0.3-0.5c.
+- `engine.c` is net.py's strict fill model in C (tests check they agree): 60 designs on 944 markets in ~20s.
+
+- **Other ground truths and order patterns (Dec 28 2026; exploration on the earlier matches only).** None makes a tennis strategy:
+  - Jump timing (`rhythm.py`): a 2c+ jump starts within 5s 5% of the time 2-15s after the last one, 19% at 30-50s (the next point), 35% once the five-level book is under 10% of its usual size.
+    Joining the best bid only 2-15s after a jump with a full book lifts -1.3% to about 0. Fills within 2s of a jump lose ~10%.
+  - Order patterns (`patterns.py`): 18 signals (imbalance, flow, order size, drain, returns, x jump risk) forecast 0.6-0.9c at best; buying costs ~2.5c. Orders of 1-9 contracts predict, larger ones don't.
+    Takers in the 3s before a jump are right only ~50% of the time.
+  - Player ratings (`results.py`, `ratings.py`; Elo on 73,698 settled Kalshi matches): Brier 0.2215 vs the market's 0.1783; nothing added to the price (t 0.3). Set-1 markets (`sets.py`): nothing added.
+
+## CS2 team ratings (research only; Dec 28 2026)
+
+Do ratings from past results know anything Kalshi's pre-match CS2 price doesn't? **NOT SUPPORTED.** `research/cs2_ratings/`: `fetch.py results|prices OUT`, `ratings.py` (pure; Elo and day-by-day
+Bradley-Terry, tuned on Jul - Sep results only), `study.py OUT` (hash 1bae160d, fixed before any price was fetched). Reports in `archive/cs2_ratings/`, data `/var/tmp/cs2_ratings`.
+- 10,219 matches, 965 teams since late 2025, 7% void. **Test Oct 1 - Dec 27 2026, 2,225 matches:** adding ratings to the price saves 0.00055 +/- 0.00044 of log loss (t 1.2); 620 bets -0.6% +/- 1.9, halves +2.3 / -3.9%;
+  1c worse -5.3%. Accuracy: price 66.0%, ratings 63.5%, always comparing 10 minutes before the start. Ratings alone lose 3-6% at gaps of 2-10c.
+- Most bets (489 of 620) came from the fit thinking favourites too cheap, not from ratings; later favourites were priced 66.4% and won 66.0%.
+- Post hoc only: ratings carry some weight where the spread is over 2c (t 2.4) or a team has under 20 matches (t 2.3), none for well-known teams (t 0.2).
+- Not tested: map picks, rosters, player form (Cito's full history is $299 a month and its terms don't guarantee rights to the data). A true edge under ~5% a bet could be missed.
+- API: `custom_strike.esports_competitor` is a stable team id; `rules_primary` has the scheduled start; `KXCS2MAP-<match>-N` gives map scores; 1-minute candles for old markets run ~4 a second.
+
+## When to stand aside: esports hedged quotes (research/tennis_edge/timing_study.py; Dec 28 2026; simulated fills)
+
+**Two of three filters PASS on later matches** (rule and hash fixed first; chosen among ~24 on 421 matches before Dec 13, tested on 292 from Dec 13; difference vs the frozen 3c rule on the same matches):
+- **C, pull both bids for 2s after either venue's mid moves 2c+ in a second:** 30-min value +1.33 points (t 2.1, Holm p 0.036), held +3.5% vs +2.5%, 18% FEWER requests. 5-min +1.24 (t 3.2).
+- **A, pull while the US five-level book is under half its 2-min median:** +1.02 (t 2.5, p 0.020), held +3.3%, but 26% MORE requests. B (venues within 2c): +0.38, FAIL.
+- They improve return per contract, not income: $34 / $38 a day vs $33 (30% / 16% fewer contracts). Stress (`timing_stress.py`): both halves, 1-5s pauses, 40-60% cut-offs, 1s delay (+1.8 / +1.6) and only trades past us
+  (+1.7 / +0.5) keep the sign. CS2 and Dota 2 only; Valorant -0.4. Without the 10 matches that helped most, the gain is about 0.
+- **Nothing was changed:** the frozen strategy, its forward test and the shadow bot run as before.
+- **Forward test of C (the pause), rule FIXED Dec 28 2026 ~17:35 UTC** (user's decision; `pause_forward.py DIR`, hash 3db51cdf): matches from 2026-12-29 00:00 UTC, pause minus base on the same matches,
+  one look at 300 matches with a base fill or Jan 31 (at least 150). PASS: 5-min difference t >= 2, 30-min and result differences > 0. Before the look it prints only the count.
+  - 5 minutes is the main measure because only it is measurable: 713 earlier matches gave +1.3 (t 4.9) at 5 min, +0.9 (t 2.2) at 30 min, +0.7 (t 1.7) at the result.
+  - Data: `research/pmus_reversal_fetch.py root@HOST DIR 2026-12-29 2100-01-01`. Read-only, nothing new runs on the server; it needs `mm-logger` and `pmus-logger` through January (19 GB free on Dec 28).
+  - `tests/test_pause_forward.py` hashes the simulator's source: don't edit `esports.work`, `maker.engine`, `engine.c`, `net.load` or `look.at` before the look.
+  - **Results queue was stuck (found Dec 28 2026; fixed in `pmus_logger.awaiting_result`, on the server since Dec 28 18:37 UTC).** It asked Gamma about the 10 oldest unsettled matches of the last 7 days, and ten without results
+    (nine cancelled) filled it: 13 finished matches were waiting, and 7 played ones had aged out unrecorded earlier. Now the least recently asked go first. Both forward tests, the paper accounts and the
+    maker logs need these results. Old file: `/var/tmp/pmus_logger.before-dec28.py` on the server.
+
+## Breakout study (research only; Dec 26 2026)
+
+Do opening-range breakouts, volatility-compression breakouts or failed-breakout reversals pay? **NOT SUPPORTED: nine tests, nine FAILs.** Report:
+`reports/ORB and volatility breakout research.md`. Code `research/breakout/` (`fetch.py` Kalshi sample, `events.py` tables, `study.py` rule bc8ed20c,
+`fade.py` rule 8ad583dd, `answers.py` / `capital.py` descriptive); outputs `archive/breakout_reports/`. Books never pooled: Kalshi (3,698 random
+markets closed Oct 1 - Dec 25, 1-minute candles, no sizes), Polymarket US esports (Dec 7-26) and other sports (Dec 3-15).
+- Average move after a break -0.4c to +1.3c vs 2-4c cost; plain breaks lose 3-4%, and 1.5-2.5% with no fee. Compression: no better than other
+  breaks, smaller later moves. ~25-55% of breaks fail, and the way back pays nothing either.
+- Kalshi ORB pick (1,000th contract, 5 min, volume, 24h) +5.4% +/- 5.2 on test: 5 of 146 events are most of it, 31% of neighbours positive. Not a lead.
+- The other venue's price explains it: 2c+ ahead of the break +1.8-2.5c in 5 min, 2c+ behind -1.7c; the break itself adds ~0 (t 1.0 / -0.4).
+- Least settled: Kalshi breaks after a compressed 24h, +1.9c +/- 1.0 next day vs 3.1c cost (262 events).
+- Kalshi listing calls: page by random close-time windows for big series, and pace ~0.5s (100 tokens) / 0.27s for candles; faster only draws 429s.
 
 ## Always-on server (deploy/)
 
@@ -1073,6 +1242,18 @@ still there 1-2 seconds later, and is it worth anything a minute after that? Rea
   - Crowding: our live fills are 8% of gap orders, 1% of gap contracts. At our order (0.68s median after the gap) someone
     else had already taken it in 14% (their first take 0.14s in); we filled 48% of those vs 95% otherwise (mean fill 42%).
     A few fast bots compete, but most gaps are not taken by anyone: size, not competition, is the limit.
+- **Reversal: gaps opened by a US price drop** (`research/pmus_reversal_fetch.py HOST OUT`, `research/pmus_reversal.py count|run OUT`,
+  rule in its docstring, hash 955eb3be, fixed Dec 26 2026 before the data was downloaded; data and `report.txt` in
+  `/var/tmp/pmus_reversal`). **NOT SUPPORTED.** Matches Dec 7-26, order 0.7s after the gap, $5, full fee. REVERSAL = the US ask fell
+  2c+ in 10s while global moved <= 0.5c.
+  - 30-min markout -2.48% +/- 2.37 (t -1.04, 294 matches, halves -7.4 / +1.5%) vs +0.07% +/- 1.38 for the other gaps; held -6.6% +/- 4.1
+    vs -1.7% +/- 2.4. All six descriptive variants are negative too.
+  - Why (seen after): these buys pay 3.9c under global, then **global falls 4.2c +/- 0.4 within 60s** to the US price. The drop is news, not a
+    liquidity shock. The other gaps also lose 2.6c of their 3.7c in 60s, and the full fee is 1.6c.
+  - So gaps at the current threshold are worth about 0 at the full fee and +2.3% +/- 1.4 (t 1.7) at the rebated one (30-min
+    markout, descriptive). Skipping US-drop gaps is a lead only: our real fills had just 50 of them ($56), too few to judge.
+  - Vectorised gap detection (tests check it equals `pmus_latency.View.gap`): the whole run takes ~30s, vs hours for the older scripts.
+  - The laptop venv holds x86_64 wheels: if numpy fails to import, run it as `arch -x86_64 .venv/bin/python`.
 - **Why quick-sell trailed its scoping** (Nov 26 2026, 34 counted matches): scoped +2.4% +/- 3.1 before the sale-price penalties (9 matches), counted
   +0.1% +/- 0.8. US caught up less (+2.5c vs +3.1c in 3 min) and global gave back more (-1.0c vs -0.1c), so the bid minus the price paid (+0.96c) only
   covers the two rebated fees (0.96c); the 1-2c penalties (half the sales) make it -2.8%. The scoped figure was within its noise.
@@ -1148,6 +1329,16 @@ history has sub-second books or US trades with their side, so this is a forward 
   Each update also replaces `mm_pending` (fills so far on linked matches still waiting for a result, with a 60s markout on
   fills at least 60s old): shown on the tab as "Waiting for results", informational only, never in the verdict.
 
+- **Both global-anchored maker verdicts: FAIL (recorded Dec 26 2026).** Simulated fills; the two tests share matches, so they
+  aren't independent.
+  - `mm_sim.py`, last look (day 21; read at day 24.5, 832 matches; pick 3c, test half 369 matches): held +1.8% +/- 4.4
+    (t 0.40, bar 2.5), 300s markout +1.6% +/- 0.6 (t 2.89, bar 3.0), $9.40/day (bar $10). All three missed.
+  - `mm_forward.py`, last look (first 300 matches): 30-min markout +3.59% +/- 1.67 (t 2.15, bar 3.0), halves +1.2% / +5.9%,
+    300s markout +2.33% (t 3.67), R -4.60% +/- 4.43 (t -1.04), $24.91/day; held (info) -1.01% +/- 4.95. Only the primary
+    bar missed; the 300s figure isn't a pass.
+  - Reading: prices move our way after a simulated fill, but no profit at the result has been shown and the fills are
+    untested. The pilot condition wasn't met. A retry needs a new rule on future matches and a test of real fills.
+    `mm-logger` still runs. `mm_forward.py` took 13 min on the server.
 - **Forward markout check (`mm_forward.py`, rule FIXED Dec 10 2026 ~05:45 UTC, hash aea26b1d; user's request).** At day 7.9
   the frozen test's pick (3c) showed test held +4.4% +/- 6.6 (t 0.66) and 300s markout +1.8% (t 1.97): the held bar
   (t 2.5) needs ~12,000 matches at a 2% edge, so mm_sim will most likely end without a PASS whatever the edge. Held P&L =
@@ -1628,6 +1819,23 @@ then `research/kalshi_weather.py OUT` (rules fixed in its docstring before runni
   Miami 146k; New Orleans / San Antonio ~17k). Median contracts traded per market in the 3h after the decision:
   58 at D-1 14:00, 666 at D 10:00.
 
+## Kalshi hourly temperature (research only; Dec 15 2026)
+
+Do the hourly markets (`KXTEMPNYCHS`, `KXTEMPMIAH`, `KXTEMPCHIHS`, `KXTEMPLAXHS`) lag the airport readings they settle on? **NOT SUPPORTED.**
+`research/kalshi_hourtemp_fetch.py OUT asos|markets|candles`, then `research/kalshi_hourtemp.py OUT` (rule in its docstring, hash 12c34a68, fixed
+before any price was fetched; data and `report.txt` in `/var/tmp/kalshi_hourtemp`; `wide_CITY.parquet` = the stations side by side).
+- They settle on Kalshi's own Weather Index: the average of 5-8 airport stations (1-minute ASOS via Synoptic) at the top of the hour, to
+  0.01 F, official ~5 min later. Strikes 1 F apart, a new set each hour. Synoptic's commercial feed is quote-only (14-day trial); tools such as
+  minutetemp.com already sell live index estimates.
+- Free stand-in: IEM `asos1min.py` (whole degrees F; DPA missing, CDW mostly). The rebuilt index matches official values to 0.3-0.45 F (sd).
+- 6,805 city-hours Sep 10 - Dec 14, train to Nov 6; readings 3 min old; buy at the candle ask. Pick T-10, edge >= 15c: train -4.3%
+  (t -1.4) -> test -1.9% +/- 2.9 (t -0.6). 0 of 20 variants positive in either period.
+- Kalshi's price already knows more: implied temperature rms 0.44 F at 30 min and 0.34 F at 2 min, ours 0.87 / 0.54. Ours adds
+  information (weight 0.07-0.18, t 3-7 on test) but improves the error by only 0.003-0.016 F.
+- Not settled: an exact, faster feed (the index itself moves ~0.2 F rms in 3 min). Small prize: median 25 contracts trade in the next minute.
+- API: batch `/markets/candlesticks?market_tickers=` (80 at a time) covers markets since Oct 10; older ones need one
+  `/historical/markets/<ticker>/candlesticks` call each (~70 min for 16k).
+
 ## Kalshi crypto (research only; Nov 30 - Dec 1 2026)
 
 Do Kalshi's BTC / ETH price markets lag spot, so a taker can buy below fair from live spot + volatility? **No.**
@@ -1957,3 +2165,38 @@ data, `report.txt` and `positions.parquet` in `/var/tmp/insider`). Design E1 of 
   whether the small-cap spread is real; a long-short version needs borrow on small caps.
 - `classify()` must stay vectorised (owner x year presence counted with groupby); the first loop version ran 10+ min.
   The run itself takes ~5 min of CPU (it ran 2h40m wall because the laptop slept).
+
+## Rebalancing front-run (research only; Dec 28 2026)
+
+Harvey, Mazzoleni and Melone (NBER w33554): trade S&P 500 against 10-year Treasuries ahead of 60/40 rebalancing. **FAIL** after the paper's sample.
+`research/rebalance/`: `data.py OUT END` (Yahoo SPY / IEF, FRED), `build.py`, `strategy.py` (pure), `study.py OUT paper|test` (rule in its docstring, hash e58debb1,
+fixed before any price after 2023-03-17 was downloaded). Reports in `archive/rebalance/`.
+- **The paper reproduces:** 1997 - Mar 2023 +10.2% a year, Sharpe 1.12 before costs (paper 10.20%, 1.11), 1.01 at 1 bp a leg each way.
+- **Mar 20 2023 - Dec 24 2026 (947 days):** +0.8% a year +/- 2.6 (t 0.3), halves +3.7 / -2.2%, 3 bp -0.8%, 5 bp -2.4%; 2026 -3.7%. The fail is by a hair on the fixed bar (upper bound 4.98% vs 5%; with a
+  yield-based bond price it would read inconclusive), but it is nowhere near a pass and lower than every 947-day stretch before.
+- Even in the paper's sample it only works at the close (next open Sharpe 0.47), and it earns most in crises (2008 +54%, 2020 +35%).
+- Details the paper leaves unclear, settled by its printed statistics: after a reset the weight drifts with the next day's return (not flat at 60%); "last week" and "first business day" name the day the
+  return is earned. The other timing gives 8.2%, Sharpe 0.91.
+
+## Volatility premium timing (research only; Dec 28 2026)
+
+"The Volatility Edge" (Zarattini, Mele, Aziz 2025), version 4: short volatility when VIX is above 10-day realized volatility and below VIX3M, sized by VIX. **FAIL** after the paper's sample.
+`research/volpremium/`: `fetch.py OUT END` (Yahoo, Cboe SHORTVOL / LONGVOL / VIX3M), `vol.py` (pure), `study.py OUT paper|test` (hash 39306455, fixed before any price after 2025-05-30 was used).
+Reports in `archive/volpremium/`.
+- **The paper reproduces:** Jan 2008 - May 2025 15.7% a year, Sharpe 0.98, worst drop -31.5% (paper 16.3%, 1.00, -31.0%). Sharpe 0.87 without 2008, 0.73 from 2012; the best 5 days made +68%.
+- **Jun 2025 - Dec 24 2026 (395 days, real SVXY x2 / VXX, 5 bp):** +1.6% a year +/- 8.0 (t 0.2), alpha -6.8% (t -0.9), beta 0.50; SPY made +16.8%. Simply always being short made more (+9.9%).
+- It is a short test: ~10% of earlier stretches this long did no better. It fails the fixed rule, but doesn't prove the edge is dead.
+- Trap: SHORTVOL lost 30% on Feb 5 2018 while SVXY lost 32% and then 83% the next day. Check short-volatility ideas on the real product (this strategy was in cash by then).
+
+## Closed-end fund discounts (research only; Dec 28 2026)
+
+Buy closed-end funds whose discount to net asset value (NAV) is unusually wide, monthly, long only. **PASS by its rule, recorded as a LEAD, and not worth trading as it stands: it beats the funds, not index funds.**
+`research/cef/`: `universe.py`, `fetch.py OUT END` (Yahoo price and NAV, symbol X<ticker>X), `panel.py`, `book.py`, `study.py OUT study|test` (hash 0341989d, fixed before any price after 2011
+was used), `census.py` (SEC Form N-CEN, needs SEC_CONTACT), `extras.py` (checks after the verdict). Reports in `archive/cef/`.
+- **Test Jan 2012 - Dec 24 2026 (180 months, ~37 funds, 0.35% per dollar traded):** A, against the same funds' NAVs, +4.06% a year +/- 0.98 (t 2.6 against the 1.5% bar); B, against holding every fund,
+  +2.80% +/- 1.08 (t 2.6). Halves A +3.6 / +4.5%, B +1.4 / +4.2%. Study years 2000-2011: +7.6% / +4.6%.
+- **Against index funds nothing is left:** alpha +0.5% a year (t 0.3) to SPY + LQD + HYG + MUB + EEM, -1.0% (t -0.5) to SPY alone. Book +10.7% a year, worst drop -26%; SPY +14.6%, -24%. The discount gain
+  roughly pays for the funds' fees and weaker holdings.
+- Fades fast: 1 day late +3.5 / +2.3%, 5 days +2.2 / +1.3%. Break-even cost 0.85-0.90% a dollar; real spreads weren't measured.
+- **Missing funds** (Yahoo drops closed ones): 125 listed funds vanished 2018-2025, last seen at -6.7% on average, mostly mergers and liquidations. With every fund the wide-discount gain is about a quarter smaller.
+- Traps: Yahoo restates old prices for later splits but only some NAVs (`panel.rescale`), and DHY / IGR prices jump 10x / 3x on Jan 2 2026 (never held).

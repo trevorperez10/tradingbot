@@ -15,8 +15,9 @@ import type { Evidence, RangeKey } from "./types";
 import ExperimentsPage from "./pages/Experiments";
 import PaperHoldPage from "./pages/PaperHold";
 import MakerPage from "./pages/Maker";
+import HedgedPage from "./pages/Hedged";
 
-// Hash routes: #/ overview, #/research experiment table, #/research/pmus_paper_hold strategy detail, #/research/maker maker tests.
+// Hash routes: #/ overview, #/research experiment table, #/research/pmus_paper_hold strategy detail, #/research/maker maker tests, #/hedged the hedged quoting shadow test.
 function useRoute() {
   const [h, setH] = useState(window.location.hash || "#/");
   useEffect(() => {
@@ -37,17 +38,17 @@ export default function App() {
   const [book, setBook] = useState("pmus_real");
   const { data: o, error, loading } = useOverview(range);
   const route = useRoute();
-  const page = route.startsWith("#/research/pmus_paper_hold") ? "paper" : route.startsWith("#/research/maker") ? "maker" : route.startsWith("#/research") ? "research" : "overview";
+  const page = route.startsWith("#/hedged") ? "hedged" : route.startsWith("#/research/pmus_paper_hold") ? "paper" : route.startsWith("#/research/maker") ? "maker" : route.startsWith("#/research") ? "research" : "overview";
   if (page !== "overview") {
     return (
       <div className="flex h-full">
         <Sidebar health={o?.health} apiError={!!error} route={page} />
         <main className="flex-1 overflow-y-auto">
           <header className="sticky top-0 z-10 border-b border-line bg-bg/95 px-6 py-3 backdrop-blur">
-            <div className="text-[11px] text-muted"><a href="#/research" className="hover:text-ink">Research</a>{page === "paper" && " / Polymarket US in-play paper"}{page === "maker" && " / Maker tests"}</div>
-            <h1 className="text-[18px] font-semibold">{page === "paper" ? "Strategy detail" : page === "maker" ? "Resting-order (maker) tests" : "Experiments"}</h1>
+            <div className="text-[11px] text-muted">{page === "hedged" ? "Live prices, no orders sent" : <a href="#/research" className="hover:text-ink">Research</a>}{page === "paper" && " / Polymarket US in-play paper"}{page === "maker" && " / Maker tests"}</div>
+            <h1 className="text-[18px] font-semibold">{page === "hedged" ? "Hedged quoting: shadow test" : page === "paper" ? "Strategy detail" : page === "maker" ? "Resting-order (maker) tests" : "Experiments"}</h1>
           </header>
-          {page === "paper" ? <PaperHoldPage /> : page === "maker" ? <MakerPage /> : <ExperimentsPage />}
+          {page === "hedged" ? <HedgedPage /> : page === "paper" ? <PaperHoldPage /> : page === "maker" ? <MakerPage /> : <ExperimentsPage />}
         </main>
       </div>
     );

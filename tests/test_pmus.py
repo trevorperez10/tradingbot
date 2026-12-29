@@ -808,3 +808,17 @@ def test_pre_match_live_sized_copy_buys_one_percent_once_per_match_and_one_team(
     # 1% of $200 = $2: 3 contracts at ~.52 (full fee) is $1.55, under $2; the top-up wants $0.45, under one contract
     assert list(t.side) == [0] and t.contracts.iloc[0] == 3 and t.cost.sum() <= 2.0
     assert t.pnl.iloc[0] == pytest.approx(3 - t.cost.iloc[0]) and PP.max_drawdown(t) == 0.0
+
+
+def test_cancelled_matches_cannot_block_the_results_of_later_ones():
+    now = 1_798_480_000.0
+    with L.PmusDB(":memory:") as db:
+        for i in range(14):                                                 # the ten oldest were cancelled: no result will ever come
+            db.upsert_match(dict(cid=f"m{i:02}", slug=f"s{i}", game="cs2", title="", name0="a", name1="b", side0=0, start_ts=now - 86400 + i))
+            db.conn.execute("INSERT INTO pmus_quotes (ts, g_ts, cid, live) VALUES (?, ?, ?, 0)", (now - 86400, now - 86400, f"m{i:02}"))
+        assert db.awaiting_result(now) == [f"m{i:02}" for i in range(10)]
+        second = db.awaiting_result(now + 60)
+        assert second[:4] == ["m10", "m11", "m12", "m13"] and len(second) == 10
+        db.set_result("m10", 1, now + 60)
+        later = [c for k in range(2, 5) for c in db.awaiting_result(now + 60 * k)]
+        assert "m10" not in later and {f"m{i:02}" for i in range(14)} - {"m10"} == set(later)
