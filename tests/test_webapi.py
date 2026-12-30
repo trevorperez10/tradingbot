@@ -1,6 +1,7 @@
 """The web dashboard API: read-only, GET only, every number tagged with its evidence level and never summed across levels."""
 
 import ast
+import dataclasses
 import numpy as np
 import sqlite3
 from pathlib import Path
@@ -9,6 +10,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+import mm_logger
 import pmus_logger
 import pmus_trader
 from webapi import app as webapp
@@ -320,3 +322,25 @@ def test_low_disk_space_is_a_problem(paths, monkeypatch):
     monkeypatch.setattr(data, "disk_component", lambda path, now: low)
     h = data.health(data.load(paths, NOW), units=all_units(), probe=True)
     assert h["status"] == "degraded" and "Disk space low: 1.0 GB free" in h["problems"]
+
+
+def test_closed_sockets_are_idle_only_when_there_is_no_match_to_follow(paths, tmp_path):
+    db, st = str(tmp_path / "mm.db"), {"started_ts": NOW - DAY, "updated_ts": NOW - 5, "links": 0}
+    m = mm_logger.MmDB(db)
+    m.con.executemany("INSERT INTO mm_conn VALUES (?, ?, 0, 'links changed')", [(NOW - 3600, "global"), (NOW - 3600, "us")])
+    m.con.commit()
+    p = dataclasses.replace(paths, mm=db)
+
+    def sockets(start=NOW - DAY, **kw):
+        m.set_status(**{**st, **kw})
+        con = sqlite3.connect(paths.pmus)
+        con.execute("UPDATE pmus_matches SET start_ts = ? WHERE cid = 'C'", (start,))      # C is being quoted live
+        con.commit(), con.close()
+        h = _health(p, all_units())
+        return {c["status"] for c in h["components"] if "socket" in c["name"]}, h["status"]
+
+    assert sockets() == ({"idle"}, "healthy")
+    assert sockets(links=2) == ({"down"}, "degraded")                     # matches to follow, but not connected
+    assert sockets(updated_ts=NOW - 600) == ({"down"}, "degraded")        # the recorder itself has stopped
+    assert sockets(start=NOW - 3600) == ({"down"}, "degraded")            # a match is in play and it isn't following it
+    assert sockets(start=NOW - 60) == ({"idle"}, "healthy")               # just started: the list refreshes every 5 minutes

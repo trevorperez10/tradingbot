@@ -1,8 +1,8 @@
 """The hedged quoting shadow test (mm_live.py --hedged) for the web dashboard. Read-only.
 
 The bot sends no orders: a "request" is one it would have sent, and a fill is simulated from the trades that really happened.
-What it measures is whether we keep up in live matches. The strategy's verdict comes from the frozen forward test
-(research/triangulation/forward.py), not from this page.
+What it measures is whether we keep up in live matches. Verdicts on profit come from the forward tests in FORWARD. Their rules
+allow only the number of matches to be shown before the look, so this page counts matches and computes no result.
 """
 
 from __future__ import annotations
@@ -22,6 +22,21 @@ from webapi.research import ratio_stats
 
 EXCHANGE_PER_S = 25                      # Polymarket US: requests a second from one address, all our programs together
 DAY = 86400.0
+# The tests on future matches: first and last start, looked at once `look` matches have a fill, no verdict under `least`.
+# research/ isn't on the server, so the numbers are repeated here; tests/test_webapi_hedged.py checks them against the rules.
+FORWARD = {
+    "hedged_quotes_forward": dict(name="Does it make money?", start=1798416000.0,
+        asks="The strategy as it stands, held to the result.",
+        bar="Return held to the result t 2.5 or more, value after 30 minutes t 2 or more, both halves positive, at least $10 a day."),
+    "hedged_quotes_pause_forward": dict(name="Does pausing after a jump help?", start=1798502400.0,
+        asks="The same, but both bids are pulled for 2 seconds after a price jump of 2 cents or more.",
+        bar="Better than without the pause: t 2 or more after 5 minutes, and still ahead after 30 minutes and at the result."),
+    "hedged_quotes_dodge_forward": dict(name="Does avoiding connected traders help?", start=1798675200.0,
+        asks="The same, but a bid is pulled while a trader connected directly to the exchange looks likely to hit it.",
+        bar="Better than without it and than pulling at the wrong times: t 2 or more after 5 minutes for both. Still ahead of the rule after 30 minutes and at the result, with at least 80% of its dollars."),
+}
+LAST, LOOK, LEAST = 1801440000.0, 300, 150
+SHARE = 713 / 880                        # of the finished matches of Dec 2-26, those where the strategy had a fill (the rules count only these)
 EMPTY = pd.DataFrame(columns=[*LEDGER_COLS, "slug", "team", "price"])
 
 
@@ -107,6 +122,39 @@ def hours(a: pd.DataFrame, now: float) -> list[dict]:
     return out
 
 
+def forward(paths: Paths, reg: dict, now: float) -> list[dict]:
+    """Progress of each forward test: finished matches, roughly how many count, and when the look is due at the last week's pace."""
+    m = None
+    try:
+        if paths.pmus and paths.mm:
+            con = connect(paths.mm)
+            try:
+                k = read(con, "SELECT cid, start_ts FROM mm_links WHERE start_ts >= ?", (min(now - 8 * DAY, *(t["start"] for t in FORWARD.values())),))
+            finally:
+                con.close()
+            con = connect(paths.pmus)
+            try:
+                m = k.merge(read(con, "SELECT cid, result FROM pmus_matches"), on="cid", how="left")
+            finally:
+                con.close()
+    except (sqlite3.Error, pd.errors.DatabaseError):
+        pass                                                                    # shown as unknown, never as 0
+    out = []
+    for i, t in FORWARD.items():
+        e = reg.get(i)
+        row = {"id": i, **t, "status": e.status if e else None, "evidence": e.evidence if e else "simulated_fill", "summary": e.summary if e else None, "last": LAST, "look": LOOK, "least": LEAST}
+        if m is not None:
+            x = m[(m["start_ts"] >= t["start"]) & (m["start_ts"] < LAST) & (m["start_ts"] <= now)]
+            done = int(x["result"].notna().sum())
+            week = m[m["start_ts"].between(now - 8 * DAY, now - DAY) & m["result"].notna()]  # skips the last day: results arrive late
+            pace, have = len(week) / 7 * SHARE, done * SHARE
+            due = max(now, t["start"]) + max(LOOK - have, 0) / pace * DAY if pace else math.inf
+            row |= {"finished": done, "waiting": len(x) - done, "counted": min(round(have), LOOK), "per_day": pace, "due": min(due, LAST), "at_cutoff": due > LAST,
+                    "expected": min(LOOK, round(have + pace * max(LAST - max(now, t["start"]), 0) / DAY))}
+        out.append(row)
+    return out
+
+
 def _names(pmus: str | None, cids: list[str]) -> dict[str, dict]:
     if not pmus or not cids:
         return {}
@@ -122,9 +170,9 @@ def page(paths: Paths, now: float | None = None, limit: int = 60) -> dict:
     now = time.time() if now is None else now
     reg = {e.id: e for e in experiments.load()}
     ref = [{"id": e.id, "title": e.title, "status": e.status, "evidence": e.evidence, "summary": e.summary}
-           for e in (reg.get(i) for i in ("hedged_quotes_forward", "hedged_quotes_audit", "hedged_quotes")) if e]
+           for e in (reg.get(i) for i in ("hedged_quotes_audit", "hedged_quotes")) if e]
     lim = mm_live.HEDGED
-    base = {"generated_ts": now, "reference": ref, "rule": {"k": lim.k, "quote_size": lim.quote_size, "max_net": lim.max_net, "delay_s": lim.shadow_delay_s}}
+    base = {"generated_ts": now, "reference": ref, "forward": forward(paths, reg, now), "rule": {"k": lim.k, "quote_size": lim.quote_size, "max_net": lim.max_net, "delay_s": lim.shadow_delay_s}}
     try:
         con = open_db(paths.hedged) if paths.hedged else None
         if con is None:
