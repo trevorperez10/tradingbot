@@ -1256,3 +1256,288 @@ value = "1bae160d"
 start = "RULE (fixed"
 end = "END RULE"
 since = "fixed"
+
+# ============================================================ Alpha discovery (Dec 29 2026): research/alpha_discovery, reports/New alpha discovery and research roadmap.md
+
+[[experiment]]
+id = "alpha_trader_labels"
+title = "Who is on the other side: exchange-connected traders against app and API traders on Polymarket US"
+markets = ["polymarket_us"]
+status = "lead"
+evidence = "price_log"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 3
+summary = "P1 and P2 SUPPORTED on held-back events, P3 NOT. Resting orders keep +1.47c (t 9.7) from ordinary opening takers and lose 1.24c (t -6.4) to exchange-connected ones in esports; +0.55c / -1.20c in other sports (5 minutes later). The hedged rule's simulated fills: ordinary minus connected +5.7c at 30 min (t 4.3), +6.6c at the result (t 3.4); connected traders are 26% of contracts. Gates on book depth and past share (P3): +1.5c (t 1.1)."
+notes = "The label (UNDEFINED intent) is an inference, not documented. It is only visible after a trade. Fills were used in earlier work, never with labels. P3's share feature briefly counted the current order on DEV; it failed anyway."
+[experiment.rule]
+path = "research/alpha_discovery/confirm.py"
+value = "639cb1bb"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "alpha_pro_risk_model"
+title = "Can we tell before a fill that an exchange-connected trader is about to hit our quote?"
+markets = ["polymarket_us", "polymarket_global"]
+status = "not_supported"
+evidence = "simulated_fill"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 2
+summary = "NOT SUPPORTED by its rule, prediction itself works: AUC 0.764 on held-back matches. Low-risk minus high-risk half of fills +2.07c at 5 min (t 3.7), +0.69c at 30 min (t 0.6, bar missed), +2.71c at the result (t 1.8)."
+notes = "Third cut of the same held-back fills. Next step is future matches only. A first version scored 0.85 because a feature leaked the current order; found, fixed and tested."
+[experiment.rule]
+path = "research/alpha_discovery/predict_pro.py"
+value = "7be8d311"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "alpha_demand_map"
+title = "Where ordinary Polymarket US buyers overpay: does the map persist?"
+markets = ["polymarket_us", "polymarket_global", "kalshi"]
+status = "lead"
+evidence = "price_log"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 4
+summary = "Three of four hold on held-back events: Valorant buyers overpay 0.56c more than other esports (t 3.0); college basketball before the start 0.61c more than the NFL (t 18); resting orders there keep +0.50c at 5 min (t 36). The evening premium did not (difference 0.00)."
+notes = "Not a profit test: see alpha_simple_quotes for why the pre-game half-cent can't be had from the back of the queue."
+[experiment.rule]
+path = "research/alpha_discovery/confirm_map.py"
+value = "fab3e07c"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "alpha_kalshi_combos"
+title = "Selling Kalshi combos (parlays): what winning quotes earned"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "historical_backtest"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 60
+summary = "NOT SUPPORTED. Different-game combos: sellers kept +19.7% of what buyers paid Dec 1-16 (t 6.5), +0.0% +/- 7.7 Dec 17-27. Over all 27 days the price is 0.42c above the product of the legs, 0.16c after a seller's fee of half the taker rate (+0.18% on the seller's money). Same-game combos: 1.5c above independent legs, but how much of that is real correlation is unknown; kept +8.3% +/- 5.2 of the price."
+notes = "69,278 combo trades (18.9% of all Kalshi trades) in 150 random 10-second windows. variants is the approximate number of cells looked at. Trades that happened, so winning quotes only. Fee rate from a third party. The sample's leg prices are 1-minute candles."
+[experiment.rule]
+path = "research/alpha_discovery/combos_check.py"
+value = "a3a1673a"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "alpha_simple_quotes"
+title = "Four simple ideas on Polymarket US: quote inside wide spreads, rest at 95c+, follow labelled takers, join the best price before a game"
+markets = ["polymarket_us"]
+status = "not_supported"
+evidence = "simulated_fill"
+verdict_date = "2026-12-29"
+variants = 60
+summary = "All rejected on the first half of the data, so the held-back half was not used. Inside wide spreads -0.9 to -2.3c; resting at 95-99c -0.3 to -0.4c, about 90% run over; following any labelled taker 0.5s later loses in all 24 cells; joining the best price on both teams before the start -0.3 to -0.5c (t -7 to -11), although resting orders as a group keep about +0.5c there: that money belongs to the front of the queue."
+notes = "No frozen rule: exploration only, reported so the count is complete."
+
+[[experiment]]
+id = "pregame_early_queue"
+title = "Getting in line early: bids 1-3c behind the best price, 2 or 6 hours before a game, never moved"
+markets = ["polymarket_us"]
+status = "fail"
+evidence = "simulated_fill"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 6
+summary = "FAIL on the earlier games (Dec 3-8, 8 sports), so Dec 9-15 was not read. All six versions lose against the price just before the start: -0.18c to -0.55c a contract (best t -0.8, worst -5.0); at the result -1.8c to +0.8c, |t| < 1. 59-69% of contracts were filled by the price falling through the bid, only 7-17% paired."
+[experiment.rule]
+path = "research/alpha_discovery/early.py"
+value = "ae92debb"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "hedged_quotes_dodge_forward"
+title = "Do the esports hedged quotes earn more when they stand aside for connected traders? Future matches"
+markets = ["polymarket_us", "polymarket_global"]
+status = "collecting"
+evidence = "simulated_fill"
+fixed = "2026-12-29"
+variants = 1
+live = "logging"
+summary = "Matches from 2026-12-31, one look at 300 matches (or Jan 31, at least 150), after the two earlier forward tests' looks. Before it, on used matches: Dec 15-26 (252, not fitted) +2.5 points at 5 min (t 4.1), +3.2 at 30 min (t 3.0), +3.1 at the result (t 3.1) over the frozen rule, about the same dollars from half the contracts; placebo +0.2 (t 0.5)."
+notes = "The idea came from fills on those same matches, so they are not a clean test. Their first half gained nothing at 5 minutes, the second +4.4. Requests rise about 40-65%."
+[experiment.rule]
+path = "research/alpha_discovery/dodge_forward.py"
+value = "414520ff"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "soccer_after_goal_quotes"
+title = "Soccer on Polymarket US: resting bids only in the quiet minute after a goal (Dec 3-15)"
+markets = ["polymarket_us", "kalshi"]
+status = "fail"
+evidence = "simulated_fill"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 90
+summary = "FAIL on later matches, both designs, but the 5-minute gain repeated. D1 (4c under both venues' average): 5 min +8.8% (t 2.2, 40 matches), 30 min -0.5%, result -2.3% (t -0.3). D2 (2c under the lower): +3.8% (t 1.4), -1.5%, +2.2%. The same windows 5 minutes later lose. About 140-235 contracts a day."
+notes = "Post hoc, both periods together (D1, 82 matches, 42 of them the ones it was picked on): 5 min +9.1% (t 4.0), result +9.4% (t 1.8), about $7 a day at 10 a quote, $20 at 50. Always-on quoting in soccer lost at 1-4c in every version tried. All recorded soccer is now used."
+[experiment.rule]
+path = "research/soccer/goal_study.py"
+value = "43a5f310"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "soccer_after_goal_kalshi"
+title = "Soccer on Kalshi: the same after-goal resting bids, resting on Kalshi's books (Dec 3-15)"
+markets = ["kalshi", "polymarket_us"]
+status = "fail"
+evidence = "simulated_fill"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 23
+summary = "FAIL, both designs, Kalshi's maker fee included. D1 (130 matches): 5 min +0.4% (t 0.2), 30 min +2.4% (t 0.7), result +2.0% (t 0.5); with a 1s delay -1.8% / -2.7%. D2 (174 matches): 5 min -0.4% (t -0.3), result +1.8% (t 0.7). The 5-minute gain seen on Polymarket US in the same matches isn't there."
+notes = "Counted: the 2 designs, 6 cells on 17 matches quoted off recorded books, and 15 designs quoted off prices rebuilt from Kalshi's trades (30 matches, unfinished download). The last lost 4-14%, but only because rebuilt prices go stale while a goal is moving the market: not evidence."
+[experiment.rule]
+path = "research/soccer/kalshi_study.py"
+value = "fe97362e"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "soccer_deep_dive"
+title = "Soccer on Kalshi: mispricing, fit between a match's markets, game state, resting orders in side markets (exploration)"
+markets = ["kalshi"]
+status = "not_supported"
+evidence = "descriptive"
+verdict_date = "2026-12-29"
+variants = 1700
+summary = "Earlier matches only (kick-offs Nov 21 - Dec 10, 1,999 matches; trades Oct 1 - Nov 20). 1 of 1,265 buying cells had t >= 3; buying what a goals model calls cheap doesn't pay; 0 outright locks. In-play resting orders in side markets, 2c from fair, pulled 0.5s after a move: +0.8c after 5 min (t 1.4), +2.8c held (t 1.2), 57 matches. Only the already-scored idea went on to a test."
+notes = "Kick-offs from Dec 11 were downloaded and not looked at. Selling 'wins by 2+' showed +20c (t 4.0) on 27 of the 60 sampled matches, but five matches carried it and the other ~1,800 show no bias beyond the 2c margin. Exact scores before kick-off: a seller at the ask keeps about 0.3c with thousands of contracts ahead in line. Variants is a rounded count of cells looked at. Resting-order fills are simulated."
+
+[[experiment]]
+id = "soccer_already_scored"
+title = "Soccer on Kalshi: buying \"player X to score\" at 95-99c after he has scored (Jun - Nov 20 2026)"
+markets = ["kalshi"]
+status = "fail"
+evidence = "historical_backtest"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 1
+summary = "FAIL, only the 5-minute check passed. From 60 s after: -0.66% (t -1.1) at 98.5c, 488 markets on 285 matches (300 needed), halves -1.2% / 0.0%; 21 lost (4.3%, upper limit 6.5%, break-even 1.4%). From 5 min after: +0.26% (t 0.4), 6 of 217 lost."
+notes = "One design, one run. The exploration's 0 losses at 95c+ in 133 and 125 markets was luck. In 20 of the 21 losers the price fell back under 50c within 12 minutes, which fits a goal ruled out or given to someone else (not checked against match reports). Purchases are other takers' trades, so this is not evidence of our own fills either."
+[experiment.rule]
+path = "research/soccer_deep/scored_study.py"
+value = "1df0c52e"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "soccer_statistics"
+title = "Soccer: do shots, corners, cards, rest days or live events add to the price? (exploration, bookmaker odds and Kalshi)"
+markets = ["kalshi", "bookmaker odds"]
+status = "not_supported"
+evidence = "descriptive"
+verdict_date = "2026-12-29"
+variants = 200
+summary = "Before the match, shot, corner and rest-day ratings add nothing to closing odds (8,312 held-back matches, every |t| <= 1.5) and a calibrated corner forecast doesn't beat Kalshi's corner price (100 matches). In play (1,931 Kalshi matches, 448 with every shot) nothing cleared t >= 3; corner markets in play have a 21c spread."
+notes = "Splits written in PLAN.md before looking. Variants is a rounded count of coefficients and buying cells. The best in-play cell became soccer_fouls_under. Kalshi corner TEST and kick-offs Dec 11 - 28 were not opened. In-play data is Kalshi's own play-by-play."
+
+[[experiment]]
+id = "soccer_fouls_under"
+title = "Soccer on Kalshi: many fouls so far, buy under (Oct 1 - Nov 20 2026)"
+markets = ["kalshi"]
+status = "fail"
+evidence = "historical_backtest"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 112
+summary = "-8.3% +/- 3.5 (t -2.4) on 4,441 buys, 543 matches; halves -12.7 / -3.9%. Paid 56.1c, under happened 52.9%. Buying over also loses (-4.4%), so it is cost, not a reversed signal. Kick-offs Dec 11 - 28 stay closed."
+notes = "The best of about 112 feature x side cells on kick-offs Nov 21 - Dec 10 (+15.9%, t 2.5, 141 matches), so a large part of that number is selection. Of the informational splits, the half-spread cut-off and league groups were not run after the verdict."
+[experiment.rule]
+path = "research/soccer_stats/fouls_study.py"
+value = "c0345a67"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+
+[[experiment]]
+id = "soccer_alpha_two_rules"
+title = "Soccer on Kalshi: longshot offers and goal-safe dips (resting orders, simulated fills)"
+markets = ["kalshi"]
+status = "fail"
+evidence = "simulated_fill"
+fixed = "2026-12-29"
+verdict_date = "2026-12-29"
+variants = 75000
+summary = "Both fail. A, offer a team at 5 - 15c in a 2c+ spread: +2.8c at the result where found (t 3.1), CHECK +2.0c (t 1.2, 449 matches), stopped there. B, bid 5c behind on the side no goal can hurt: 5-minute value +3.4c where found, CHECK +4.7c (t 3.2), TEST Dec 11 - 28 +2.2c (t 1.85, Holm p 0.065, 219 matches)."
+notes = "Best cells of a scan of roughly 75,000 overlapping cells. B valued at the mid; closed at the real quote it kept +0.7c (t 0.8) on CHECK + TEST. Lead only, seen after the verdict: 8c behind keeps +3.5c sold (t 3.2) and +8.6c held (t 2.5) on 172 CHECK + TEST matches, about $1.30 - 3 a day at 10 contracts; see soccer_deep_dip_forward. TEST was opened for B only; A was never computed on it."
+[experiment.rule]
+path = "research/soccer_alpha/study.py"
+value = "d74f456a"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+[[experiment.changes]]
+date = "2026-12-29"
+from = "8a1d5b78"
+to = "d74f456a"
+reason = "Before any CHECK price was built: an order also counts as filled when the other side's best price reaches it, because a goal in a thin market can move the price past an offer without a trade being printed. It lowers rule A's exploration figure from +3.2c to +2.8c."
+
+[[experiment]]
+id = "soccer_deep_dip_forward"
+title = "Forward test: soccer bids 8c behind where no goal can hurt (Kalshi, simulated fills)"
+markets = ["kalshi"]
+status = "collecting"
+evidence = "simulated_fill"
+fixed = "2026-12-29"
+variants = 1
+summary = "Kick-offs from 2026-12-30 19:15 UTC, one look at the first 200 matches with a fill or at the end of February 2027 (at least 120). PASS: sold at the real quote after 5 minutes t >= 2, held > 0, both halves > 0, > 0 without the best five matches."
+notes = "The depth was chosen after seeing 172 earlier matches (+3.5c sold, t 3.2), so that figure is probably too high. The 5c version failed (soccer_alpha_two_rules). Prices are downloaded afterwards with dip_forward.py update; only the count is shown before the look."
+[experiment.rule]
+path = "research/soccer_alpha/dip_forward.py"
+value = "1aca67d9"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+[[experiment.changes]]
+date = "2026-12-29"
+from = "31bc8842"
+to = "eb3a3035"
+reason = "The time of fixing was written as 23:10 PST; it was 22:45. Nothing else changed, and no match of the test had kicked off."
+[[experiment.changes]]
+date = "2026-12-30"
+from = "eb3a3035"
+to = "1aca67d9"
+reason = "User's request: start moved from 2026-12-31 00:00 UTC to 2026-12-30 19:15 UTC to include that evening's games. Changed before any of them had kicked off, without looking at any price. Nothing else changed."
+
+[[experiment]]
+id = "soccer_goal_pricing"
+title = "Does Kalshi price a goal right? Handicap bids 5c behind in the minute after a goal, plus accuracy checks"
+markets = ["kalshi"]
+status = "collecting"
+evidence = "simulated_fill"
+fixed = "2026-12-30"
+variants = 28178
+summary = "Frozen before any Jan - Sep 2026 price was read. Verdict pending."
+[experiment.rule]
+path = "research/soccer_goals/study.py"
+value = "dcac8d15"
+start = "RULE (fixed"
+end = "END RULE"
+since = "fixed"
+[[experiment.changes]]
+date = "2026-12-30"
+from = "7fe033b9"
+to = "dcac8d15"
+reason = "Sample enlarged: only 76 of the 1,500 matches had a fill (100 needed), because just 827 had handicap markets. The trade's profit on them was not shown. The next matches of the same random order with a handicap market are added, 2,500 in all; the rule itself and every condition are unchanged."
