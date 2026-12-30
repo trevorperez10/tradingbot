@@ -1,6 +1,9 @@
 """The hedged shadow page: figures worked out by hand from a small mm_live database."""
 
 import dataclasses
+import re
+import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -78,3 +81,38 @@ def test_hedged_route_and_reading_after_the_bot_stopped(hp, monkeypatch):
     webapp._cache.clear()
     r = TestClient(webapp.app).get("/api/hedged")
     assert r.status_code == 200 and r.json()["result"]["fills"] == 4
+
+
+def test_forward_tests_repeat_the_frozen_numbers():
+    root = Path(__file__).resolve().parents[1] / "research"
+    for i, f in (("hedged_quotes_forward", "triangulation/forward.py"), ("hedged_quotes_pause_forward", "tennis_edge/pause_forward.py"), ("hedged_quotes_dodge_forward", "alpha_discovery/dodge_forward.py")):
+        s = (root / f).read_text()
+        start, last = map(float, re.search(r"^FROM, LAST = ([\d.]+), ([\d.]+)", s, re.M).groups())
+        look, least = map(int, re.search(r"^LOOK, LEAST.*? = (\d+), (\d+)", s, re.M).groups())
+        assert (hedged.FORWARD[i]["start"], hedged.LAST, hedged.LOOK, hedged.LEAST) == (start, last, look, least)
+        assert i in {e.id for e in hedged.experiments.load()}
+
+
+def test_forward_tests_count_matches_and_show_no_result(paths, tmp_path):  # noqa: F811
+    t0, now = hedged.FORWARD["hedged_quotes_forward"]["start"], hedged.FORWARD["hedged_quotes_forward"]["start"] + 2.5 * DAY
+    mm = str(tmp_path / "mm.db")
+    con, pm = sqlite3.connect(mm), sqlite3.connect(paths.pmus)
+    con.execute("CREATE TABLE mm_links (cid TEXT, start_ts REAL)")
+    # 70 finished in the week before the test, 20 finished on its first day, 10 on its second, 3 without a result, 5 not started
+    for n, at, res in ((70, t0 - 3 * DAY, 1), (20, t0 + 60, 0), (10, t0 + DAY + 60, -1), (3, now - 60, None), (5, now + 3600, None)):
+        for j in range(n):
+            c = f"{at}-{j}"
+            con.execute("INSERT INTO mm_links VALUES (?, ?)", (c, at))
+            pm.execute("INSERT INTO pmus_matches (cid, slug, game, side0, start_ts, result) VALUES (?, 's', 'cs2', 0, ?, ?)", (c, at, res))
+    con.commit(), pm.commit()
+    p = dataclasses.replace(paths, mm=mm)
+    a, b, c = hedged.page(p, now)["forward"]
+    assert (a["finished"], a["waiting"], a["counted"], b["finished"], c["finished"]) == (30, 3, 24, 10, 0)
+    pace = 100 / 7 * hedged.SHARE
+    assert a["per_day"] == pytest.approx(pace) and not a["at_cutoff"]
+    assert a["due"] == pytest.approx(now + (300 - 30 * hedged.SHARE) / pace * DAY)
+    assert c["due"] == pytest.approx(c["start"] + 300 / pace * DAY)
+    assert not {"pnl", "roi", "t", "m300", "m1800"} & set(a)
+    late = hedged.forward(p, {}, hedged.LAST - DAY)[0]                          # no finished match in the last week: no pace, so the cut-off date
+    assert late["at_cutoff"] and late["due"] == hedged.LAST and late["expected"] == 24
+    assert "finished" not in hedged.page(paths, now)["forward"][0]              # no price log: unknown, not 0

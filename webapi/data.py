@@ -38,6 +38,7 @@ EVIDENCE = ("real", "shadow", "paper", "simulated_fill", "price_log", "historica
 LEDGER_COLS = ["cid", "pos", "ts", "settled_ts", "cost", "fee", "pnl", "contracts", "payout", "fair", "edge", "slip_c", "title", "game"]
 RANGES = {"today": None, "7d": 7, "30d": 30, "90d": 90, "all": None}
 STALE_S = 120.0
+MM_GAMES = ("cs2", "dota2", "lol", "valorant")     # the games the maker log follows
 
 
 @dataclass(frozen=True)
@@ -296,7 +297,7 @@ def load(paths: Paths, now: float | None = None) -> dict:
             out["pmus_last_quote"] = r[0] if r else None
             st = read(con, "SELECT * FROM pmus_status") if has_table(con, "pmus_status") else pd.DataFrame()
             out["pmus_status"] = st.iloc[0].to_dict() if len(st) else None
-            out["quotes"] = pd.DataFrame() if not has_table(con, "pmus_quotes") else read(con, "SELECT q.*, m.title, m.name0, m.name1, m.game, m.side0 FROM pmus_quotes q JOIN pmus_matches m USING (cid) "
+            out["quotes"] = pd.DataFrame() if not has_table(con, "pmus_quotes") else read(con, "SELECT q.*, m.title, m.name0, m.name1, m.game, m.side0, m.start_ts FROM pmus_quotes q JOIN pmus_matches m USING (cid) "
                                       "WHERE q.ts >= ? AND q.live = 1", (now - 30,))
         finally:
             con.close()
@@ -627,6 +628,15 @@ def disk_component(path: str, now: float, usage: Callable = shutil.disk_usage) -
     return c | {"problem": None if status == "ok" else f"Disk space low: {free:.1f} GB free"}
 
 
+def missed_match(d: dict) -> bool:
+    """Is a match in play that the maker log should be following? (Its games, up to 4 hours after the scheduled start; 10 minutes to pick a match up.)"""
+    q = d.get("quotes")
+    if q is None or q.empty:
+        return False
+    age = d["now"] - q["start_ts"]
+    return bool((q["game"].isin(MM_GAMES) & (age > 600) & (age < 4 * 3600 - 600)).any())
+
+
 def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) -> dict:
     """Trading-system health, separate from the API's own (`/api/health` only says this process answers).
     Overall: "healthy" only if every required component is ok (or idle); any stale / down -> "degraded"; otherwise, if
@@ -675,7 +685,14 @@ def health(d: dict, units: dict[str, dict] | None = None, probe: bool = True) ->
             comps.append(component("data", "Polymarket US quotes", "ok" if fresh else ("idle" if live == 0 else "stale"), float(q), now,
                                    "no live match right now" if live == 0 and not fresh else None))
     for key, label in (("mm_conn", "Maker log"), ("mmk_conn", "Kalshi-anchored log")):
+        st = d.get(key.replace("conn", "status"))
+        no_match = st is not None and now - float(st["updated_ts"]) <= STALE_S and int(st["links"] or 0) == 0    # running, with nothing to subscribe to
+        if no_match and key == "mm_conn" and missed_match(d):
+            no_match = False
         for c in d.get(key) or []:
+            if no_match and not c["up"]:
+                comps.append(component("data", f"{label}: {c['feed']} socket", "idle", float(c["ts"]), now, "closed: no match to follow right now"))
+                continue
             comps.append(component("data", f"{label}: {c['feed']} socket", "ok" if c["up"] else "down", float(c["ts"]), now, c.get("note") or None))
     if probe and d["paths"].pmus:
         comps.append(disk_component(d["paths"].pmus, now))

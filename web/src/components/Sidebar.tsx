@@ -65,7 +65,7 @@ export default function Sidebar({ health, apiError, route = "overview" }: { heal
                     <span className="truncate">{c.name.replace(": last order sent", "").replace(": last order", "").replace(": last trade", "")}</span>
                   </span>
                   <span className={`shrink-0 ${c.status === "stale" || c.status === "down" ? "text-[#f59e0b]" : ""}`}>
-                    {c.status === "unknown" ? "?" : c.status === "down" ? "down" : isNum(c.age_s) ? ago(c.age_s) : c.group === "strategy" && c.detail ? c.detail.split(" ")[0] : "—"}
+                    {c.status === "unknown" ? "?" : c.status === "down" ? "down" : c.status === "idle" ? "idle" : isNum(c.age_s) ? ago(c.age_s) : c.group === "strategy" && c.detail ? c.detail.split(" ")[0] : "—"}
                   </span>
                 </div>
               ))}

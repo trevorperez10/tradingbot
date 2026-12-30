@@ -11,10 +11,15 @@ interface MatchRow {
   pairs: number; pair_cost: N; cost: number; at_risk: number; fills: number; last_ts: number; settled_ts: N; pnl: N;
 }
 interface Request { ts: number; title: string; team_name: string | null; kind: string; price: N; qty: N; status: string; latency_ms: N }
+interface Forward {
+  id: string; name: string; asks: string; bar: string; status: string | null; evidence: Evidence; summary: string | null; start: number; last: number; look: number; least: number;
+  finished?: number; waiting?: number; counted?: number; per_day?: N; due?: N; at_cutoff?: boolean; expected?: number;
+}
 interface Hedged {
   generated_ts: number; state: "running" | "halted" | "stale" | "starting" | "not_started" | "unreadable"; error?: string;
   rule: { k: number; quote_size: number; max_net: number; delay_s: number };
   reference: { id: string; title: string; status: string; evidence: Evidence; summary: string }[];
+  forward: Forward[];
   updated_ts?: number; started_ts?: number; first_ts?: N; halted?: string | null; feeds?: Record<string, boolean>; links?: N; quotes?: N; live?: N;
   result?: {
     pnl: N; cost: N; roi: N; se: N; t: N; matches: number; fills: number; contracts: number; matches_filled: number; open_matches: number;
@@ -31,6 +36,7 @@ const STATE: Record<Hedged["state"], [string, string]> = {
   running: ["Running", "#22c55e"], halted: ["Paused", "#f59e0b"], stale: ["Not updating", "#ef4444"], starting: ["Starting", "#60a5fa"],
   not_started: ["Not started", "#7b8698"], unreadable: ["Can't read its log", "#ef4444"],
 };
+const day = (ts: number) => new Date(ts * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const secs = (x: N | undefined) => (isNum(x) ? `${x < 0.1 ? x.toFixed(3) : x.toFixed(2)}s` : "—");
 const KIND: Record<string, string> = { place: "Place", move: "Move", pull: "Cancel" };
 const EXPECT: Record<string, string> = { ok: "accepted", refused: "refused: would have crossed", pending: "on its way", error: "failed" };
@@ -51,6 +57,30 @@ function Row({ name, value, note, frac, bad }: { name: string; value: string; no
       <div className="flex items-baseline justify-between gap-3 text-[12px]"><span>{name}</span><span className={`num ${bad ? "text-neg" : ""}`}>{value}</span></div>
       {isNum(frac) && <div className="mt-1"><Bar frac={frac} color={bad ? "#ef4444" : "#60a5fa"} /></div>}
       <div className="mt-0.5 text-[10px] text-muted">{note}</div>
+    </div>
+  );
+}
+
+function ForwardTest({ t, now }: { t: Forward; now: number }) {
+  const open = t.status === "collecting", known = isNum(t.counted), before = now < t.start;
+  const [word, col] = !open ? [t.status ?? "Not in the registry", t.status === "pass" ? "#22c55e" : t.status === "fail" ? "#ef4444" : "#7b8698"]
+    : before ? [`Starts ${day(t.start)}`, "#60a5fa"] : ["Collecting", "#2dd4bf"];
+  return (
+    <div className="min-w-0 px-4 py-3 text-[12px]">
+      <div className="flex items-baseline justify-between gap-3"><span className="text-[13px] font-semibold">{t.name}</span>
+        <span className="whitespace-nowrap text-[11px] font-medium capitalize" style={{ color: col }}>{word}</span></div>
+      <div className="mt-1 text-muted">{t.asks}</div>
+      {!open ? <div className="mt-3 leading-relaxed">{t.summary}</div> : (
+        <>
+          <div className="mt-3 flex items-baseline justify-between"><span className="num text-[18px] font-semibold">{known ? `about ${num(t.counted)}` : "—"}<span className="text-[12px] font-normal text-muted"> of {t.look} matches</span></span></div>
+          <div className="mt-1.5"><Bar frac={(t.counted ?? 0) / t.look} color="#2dd4bf" /></div>
+          <div className="mt-1.5 text-[11px] text-muted">{!known ? "The match list can't be read right now." : before ? `Counts matches from ${day(t.start)}. None has been played yet.` : `Matches from ${day(t.start)}. ${num(t.finished)} finished, ${num(t.waiting)} started without a result yet.`}</div>
+          {known && <div className="mt-2">{!t.per_day ? "No finished match in the last week, so no date can be estimated."
+            : t.at_cutoff ? <>Result about {day(t.last - 86400)}, the last day counted, with about {num(t.expected)} matches.{t.expected! < t.least && <span className="text-[#f59e0b]"> Under {t.least} means no verdict.</span>}</>
+              : <>Result about {day(t.due!)}.</>}</div>}
+        </>
+      )}
+      <div className="mt-2 text-[11px] leading-relaxed text-muted"><span className="text-ink">To pass:</span> {t.bar}</div>
     </div>
   );
 }
@@ -105,8 +135,16 @@ export default function HedgedPage() {
       <div className="panel px-4 py-3 text-[12px] leading-relaxed text-muted">
         While a match is in play, the bot pretends to rest a bid of {d.rule.quote_size} contracts on each team, {Math.round(d.rule.k * 100)}¢ under global Polymarket's price, holding at most {d.rule.max_net} more of one team than the other.
         Every request is delayed {d.rule.delay_s.toFixed(2)}s before it counts, and a fill needs a real trade that reaches our simulated place in line.
-        <span className="text-ink"> The main question here is whether we keep up with live prices.</span> The verdict on profit comes from the separate frozen test below.
+        <span className="text-ink"> The main question here is whether we keep up with live prices.</span> Profit is judged by the three tests below.
       </div>
+
+      <Panel title={<>Tests on new matches <Badge ev="simulated_fill" small /></>} right={<span className="text-[11px] text-muted">{isNum(d.forward[0]?.per_day) && `${num(d.forward[0].per_day, 0)} counted matches a day over the last week`}</span>}>
+        <div className="grid divide-y divide-line/60 xl:grid-cols-3 xl:divide-x xl:divide-y-0">{d.forward.map((t) => <ForwardTest key={t.id} t={t} now={d.generated_ts} />)}</div>
+        <div className="border-t border-line/60 px-4 py-2.5 text-[11px] leading-relaxed text-muted">
+          Each rule was fixed before its first match and gets one look, so no returns are shown until then. The three share most of their matches, so they aren't independent.
+          Counts are estimates: a match counts only if the strategy had a fill, which was {pct(713 / 880, 0)} of finished matches in December. t is the result divided by its margin of error; around 2 is suggestive, 3 is solid.
+        </div>
+      </Panel>
 
       {!r || !s ? <div className="panel"><Empty>{d.error ?? "Nothing recorded yet."}</Empty></div> : (
         <>
@@ -115,7 +153,7 @@ export default function HedgedPage() {
               sub={r.matches ? <>{pct(r.roi, 1, true)}{isNum(r.se) && <> ± {pct(r.se)}</>} on {usd(r.cost)} · {r.matches} matches</> : "no match with a fill has finished"} />
             <Tile label="Simulated fills" value={num(r.fills)} sub={<>{num(r.contracts)} contracts on {num(r.matches_filled)} matches</>} />
             <Tile label="Contracts paired" value={pct(r.paired, 0)} sub="one of each team: pays $1 whoever wins" />
-            <Tile label="At risk now" value={usd(r.open_at_risk)} sub={<>{num(r.open_matches)} unfinished matches, {usd(r.open_cost)} spent</>} />
+            <Tile label="At risk now" value={usd(r.open_at_risk)} sub={<>{num(r.open_matches)} unfinished {r.open_matches === 1 ? "match" : "matches"}, {usd(r.open_cost)} spent</>} />
           </div>
 
           <div className="grid gap-4 xl:grid-cols-3">

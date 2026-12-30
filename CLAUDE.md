@@ -251,7 +251,7 @@ Build on the laptop with `arch -x86_64 npm run build` (its node_modules are x64)
 - Health (`health()`): components (feed heartbeats with error count and status note, newest quote row, mm_conn sockets,
   systemd services and timer jobs, last order per book, real money on/off, stop file), each ok / stale / down / idle /
   info / unknown. Overall "healthy" only if every required one is ok; anything systemd can't confirm is "unknown", never
-  green. `/api/health` only says the API process answers. The journal isn't readable by `bot`, so no journal errors.
+  green. Since Dec 29 2026 the maker log's sockets read "idle", not "down", while it runs with no match to follow (overnight), unless a match is in play that it should have. `/api/health` only says the API process answers. The journal isn't readable by `bot`, so no journal errors.
 - Kalshi book: `kalshi_attribution.py` positions with class `bot` (`TB_KALSHI_ATTRIBUTION`, server
   `/var/lib/tradingbot/tax-attribution/attribution_positions.csv`); mixed / unknown / manual are counted and excluded.
 
@@ -747,6 +747,9 @@ resting order has tested the fills. Report: `reports/Consolidated research and h
   ~21 ms from global's change to our request.
 - **Shadow running on the server since Dec 28 2026 02:38 UTC** (user's decision; service `mm-hedged`, `/var/lib/tradingbot/mm_hedged.db`, no orders). It answers one question: do we keep
   up in live matches? The profit verdict stays with `forward.py` (which still simulates 15 a second). Dashboard: http://localhost:8502/#/hedged (`/api/hedged`, `webapi/hedged.py`).
+  - Since Dec 29 2026 the page also shows the three forward tests (`hedged.FORWARD`: hedged quotes, pause, dodge): finished matches, about how many count (81% had a fill Dec 2-26) and the expected look date at the
+    last week's pace. Counts only: the rules allow no returns before the look. Status comes from `experiments.toml`, so copy that to the server too when a verdict is recorded.
+  - Pace: about 9 counted matches a day over the holidays (about 28 a day Dec 2-26), so the looks fall between about mid-January and Jan 31, not a firm Jan 11.
   - Request cap: 15 a second with a burst of 15 let 29 through in one second on recorded matches (limit 25 for our whole address; another docs page says 20). 12 + 6 = at most 18, same
     simulated return (+2.65% vs +2.64%), slowest 1% of waits 0.36s on the worst day. The rulebook (5.3(c), Apr 2026) bans "excessive messaging" without a number; we'd send ~36,000 requests
     a day (~60 a fill): ask Polymarket US in writing before any real pilot.
@@ -846,6 +849,89 @@ Bradley-Terry, tuned on Jul - Sep results only), `study.py OUT` (hash 1bae160d, 
   - **Results queue was stuck (found Dec 28 2026; fixed in `pmus_logger.awaiting_result`, on the server since Dec 28 18:37 UTC).** It asked Gamma about the 10 oldest unsettled matches of the last 7 days, and ten without results
     (nine cancelled) filled it: 13 finished matches were waiting, and 7 played ones had aged out unrecorded earlier. Now the least recently asked go first. Both forward tests, the paper accounts and the
     maker logs need these results. Old file: `/var/tmp/pmus_logger.before-dec28.py` on the server.
+
+## Alpha discovery (research/alpha_discovery/; Dec 29 2026; research only)
+
+Mined our own logs for something new. Report: `reports/New alpha discovery and research roadmap.md` (ranks five ideas, three proposed experiments; appendix = the whole registry via `inventory.py`). Data `/var/tmp/alpha`.
+Splits fixed first: esports before / from Dec 15, sports before / from Dec 9, combos before / from Dec 17. **All of it is now used**; matches from Dec 28 were not read (only trade sizes of one, to check the volume counter).
+- **Trader labels** (`taker_intent` / `maker_intent` in the US trade feed): `UNDEFINED` = read as an exchange-connected member ("pro"; an inference: our 1,365 API fills are never it). Held-back (`confirm.py`, 639cb1bb):
+  resting orders keep +1.47c from ordinary opening takers (t 9.7) and lose 1.24c to pros (t -6.4) in esports, +0.55 / -1.20c in other sports. Our simulated hedged fills: pros hit 26%, ordinary minus pro +5.7c at 30 min
+  (t 4.3), +6.6c at the result (t 3.4). Ordinary makers as a group earn about nothing: what they win from ordinary takers, pros take back.
+- **Pro-risk model** (`predict_pro.py`, 7be8d311): AUC 0.764 on held-back fills, but low- minus high-risk fills +2.1c at 5 min (t 3.7), +0.7c at 30 min (t 0.6): **NOT SUPPORTED**, best lead.
+  Trap: features must use trades at least 0.25s old, or other fills of the same order leak the label (0.85 became 0.72).
+- **Demand map** (`confirm_map.py`, fab3e07c): Valorant's premium (+0.56c over other games) and college basketball's before the start persist; the evening premium does not; team premiums don't repeat.
+- **Before games** resting orders keep 0.2-0.5c on 4-5M contracts a day, but joining the best price loses 0.3-0.5c (`pregame.py`): it is queue priority. Resting 1-3c behind 2-6 hours early also **FAILS** (`early.py`, ae92debb; six versions -0.2 to -0.6c, 59-69% run over; Dec 9-15 not read).
+- **Forward test, FIXED Dec 29 2026 (`dodge_forward.py`, 414520ff; user's decision):** the frozen 3c hedged rule with bids pulled while a refitted model (`dodge.py`, `dodge_model.json`) expects a pro to hit them, against the rule
+  and a placebo. Matches from 2026-12-31 00:00 UTC, one look at 300 (mid-January to Jan 31, by pace), **after** the looks of `forward.py` and `pause_forward.py`. Used matches Dec 15-26: +2.5 points at 5 min (t 4.1), +3.1 at the result (t 3.1), same
+  dollars from half the contracts, placebo ~0; not a clean test (the idea came from their fills). `tests/test_dodge_forward.py` hashes the code and model: don't edit them before the look.
+  Commands: `python research/pmus_reversal_fetch.py root@HOST DIR 2026-12-31 2100-01-01`, `dodge_forward.py labels root@HOST DIR`, `dodge_forward.py DIR`. Needs `mm-logger` and `pmus-logger` through January.
+- **Kalshi combos** (`combos*.py`, a3a1673a; 18.9% of trades): different-game sellers kept +19.7% then +0.0% +/- 7.7: **NOT SUPPORTED**; 0.16c left after the fee. Same-game is 14% above independent legs, real correlation unknown.
+- Rejected: quoting inside wide spreads, resting at 95c+, following labelled takers. The public feed omits some volume (exchange counter a median 1.46x the tape).
+
+## Soccer quoting (research/soccer/; Dec 29 2026; research only, simulated fills)
+
+Do the esports-style resting bids work on soccer? **NOT SUPPORTED: both designs fail their rule; one lead (the minute after a goal).** Polymarket US soccer, Dec 3-15, 399 matches (three yes-no markets each), split at
+Dec 9 00:00 UTC. `volume.py`, `quotes.py` (64 designs), `goals.py` (26 more), `goal_study.py` (rule 43a5f310), `extras.py`; data and `report.txt` in `/var/tmp/soccer`, copy in `archive/soccer/`.
+- **Volume** (`volume.py`): Polymarket US has 8% of the combined Kalshi + US contracts in soccer vs 12-16% in NBA / NFL / NHL / college / esports, 10% tennis. Median 17k contracts a match (Kalshi 217k); EPL mean 372k vs 3.5M.
+- Before kick-off the spread is 1c with ~17-25k contracts queued at the best price; in play ~300-500. Always-on bids 1-4c under any fair lose or make nothing: goals run them over.
+- **Quiet minute:** bids only 5-60s after a 6c+ move in 10s (play has stopped). Picked matches: D1 5 min +9.3%, result +18.8%. **Later matches: D1 5 min +8.8% (t 2.2), 30 min -0.5%, result -2.3% +/- ~8; D2 +3.8% (t 1.4) / -1.5% / +2.2%: FAIL.** The
+  same windows 5 minutes later lose; 1s delay and only-trades-past-us keep the 5-minute gain. Both periods, post hoc: 5 min +9.1% (t 4.0), ~$7 a day at 10 a quote, ~$20 at 50.
+- After a goal the price neither drifts nor reverses (|t| < 1.7 to 15 min in Kalshi's price), so there is nothing to buy as a taker.
+- All recorded soccer is used; nothing records it since Dec 15.
+- **Same designs resting on Kalshi: FAIL (`kalshi_study.py plan|fetch|run OUT`, rule fe97362e).** Recorded Kalshi books, its public trades, maker fee (0.0175 in the big leagues), only trades past our price: D1 5 min +0.4% (t 0.2),
+  result +2.0% (t 0.5), 130 matches; D2 -0.4%, +1.8% (t 0.7), 174 matches; 1s delay -1.8% / -1.6% at 5 min. The 5-minute gain exists only on Polymarket US.
+- **Trap:** don't rebuild Kalshi's prices from its trades (`kalshi_goals.py`): they go stale just as a goal moves the market, and the same bids then look like -4% to -14%. Against recorded books (`kalshi_books.py`) it is about 0.
+  So matches without recorded books can't be tested.
+
+## Soccer deep dive on Kalshi (research/soccer_deep/; Dec 29 2026; research only)
+
+Is any Kalshi soccer market mispriced enough to trade? **NOTHING FOUND: the exploration gave one candidate, and it FAILED its test.** `PLAN.md` (ideas and date split, written first), `fetch.py`, `build.py` (prices + score read from the
+totals ladder), `model.py`, `states.py`, `trades.py`, `side_quotes.py`, `scores.py`, `bias.py`, `decided.py`, `scored_study.py`; data `/var/tmp/soccer2`, reports `archive/soccer/deep_*`. Explored: kick-offs Nov 21 - Dec 10 (1,999 matches),
+trades Oct 1 - Nov 20. **Kick-offs Dec 11-28 are downloaded and were never looked at.**
+- **Already scored (rule 1df0c52e): FAIL.** Buying "player X to score" at 95-99c once it has traded there for a minute: -0.66% (t -1.1), 21 of 488 markets lost (4.3% vs 1.4% break-even). In the exploration none had lost.
+- **Buying at the quote:** 1 of 1,265 cells with t >= 3, median -5.9%. Game state, big clubs, draws, drift: nothing. YES buyers lose far more than NO buyers (exact scores -30%).
+- **Do a match's markets fit together?** To ~1-1.6c. Buying what the goals model (from winner + totals) calls cheap doesn't pay; 0 outright locks.
+- **Selling exact scores before kick-off:** ~0.3c a contract at the ask, behind ~9,000-13,000 contracts (live check of a few EPL matches).
+- **Resting inside wide in-play gaps** (60 matches, simulated): 2c from fair, pulled 0.5s after a move, +0.8c at 5 min (t 1.4). "Wins by 2+" at +20c was five matches; the other ~1,800 show no bias.
+- **Trap: include markets that never traded** (`fetch.py candles OUT START END never`). Leaving them out keeps winners (a scorer's market trades after he scores): first goalscorer looked 2.8c cheap and buying every score looked like a sure
+  profit in 73-93 matches. With them, neither exists.
+
+## Soccer statistics (research/soccer_stats/; Dec 29 2026; research only)
+
+Does better soccer data (shots, corners, cards, fouls, rest days, live events) know something the price doesn't? **NOTHING FOUND.** `PLAN.md` (ideas and date split, written first), `market.py`, `corners.py`, `quotes.py`,
+`versus.py`, `events.py`, `panel.py`, `press.py`, `corners_live.py`, `fouls_study.py`, `worth.py`; data `/var/tmp/soccer3`, reports `archive/soccer/stats_*`.
+- **Before the match:** shot, corner and rest-day ratings add nothing to bookmakers' closing price (8,312 held-back matches, every |t| <= 1.5); nor does this season's expected goals (1,732 matches, in-sample).
+  The corner forecast is good (slope 1.01 on 7,420 unseen matches) but Kalshi's corner price is as good or slightly better (100 matches); buys at 2%+ gaps lose 11-16%.
+- **In play** (1,931 matches, 448 with every shot): shots, corners, cards, substitutions add nothing to the price; after the stoppage board, totals priced 49.8% happened 49.8%. Corner markets in play have a 21c spread.
+- **Many fouls so far, buy under (rule c0345a67): FAIL.** The best of ~112 in-play cells (+15.9%, t 2.5, Nov 21 - Dec 10) lost 8.3% +/- 3.5 on matches it wasn't picked on (Oct 1 - Nov 20, 543 matches, 4,441 buys), both halves negative;
+  buying over loses too (-4.4%). Kick-offs Dec 11-28 stay closed, never looked at.
+- **What live shot data could be worth at best** (`worth.py`, a rough calculation from arXiv 2605.16066's coefficient, assuming nobody else uses it): moves a fair price 1.4-1.8c against 1.6-2.0c of cost; beats the cost about a third of the time, by 1.1-1.4c.
+
+Data sources checked Dec 29 2026:
+- **Kalshi's own play-by-play** (free, documented, no key): `/milestones?type=soccer_tournament_multi_leg`, `/live_data/milestone/{id}`, `.../game_stats`; finished matches stay readable; ~7 matches a second, no 429s. About a quarter of
+  matches have every shot and foul; the rest only goals, corners, cards, substitutions. No expected goals. 9-13% of matches miss a goal or keep a ruled-out one. Genius events carry two times: a median 1.9s apart (302 matches); our own delay in a live match isn't measured.
+- **Kalshi's Developer Agreement v1.1 (section 3)** limits the API to a member's own trading on Kalshi, storing data included, bars sharing it, and bars using the API to monitor its performance. Its separate Data Feed Program (CFTC filing, Oct 14 2026)
+  covers basketball, football, table tennis and elections for members with 1%+ of maker volume: not soccer.
+- **football-data.co.uk** (free, private light use): 22 divisions, shots, corners, cards, referee, closing odds; expected goals from 2026/27 only. Use the address without `www.`.
+- Paid: Sportmonks EUR 29-249 a month plus EUR 199-399 for live expected goals (updated every 30-60s); API-Football about $19. The official low-delay feeds (Genius, Sportradar, Stats Perform) are contracts with sportsbooks, no public price.
+- Not used: StatsBomb open data (its licence forbids commercial use, analysis included), FBref (lost its advanced stats Jan 2026), Understat, FotMob, Sofascore, ESPN (automated access blocked or barred).
+- Trap: the feed's clock starts at the real kick-off, not the listed one, and half-time length varies: `panel.py` times events from the feed's own stamp or the usual delay, never from prices.
+
+## Soccer alpha discovery (research/soccer_alpha/; Dec 29 2026; research only, simulated fills)
+
+What do full one-minute bars of every Kalshi soccer market show? **Both frozen rules FAIL; one lead (deep dips on the side a goal can't hurt).** Report: `reports/soccer_alpha_discovery.md`. `PLAN.md` (split and bars, written first), `fetch.py`, `build.py`,
+`fair.py` (goals model + what the next goal does to each price), `mine.py` / `placebo.py` / `boost.py` / `tapes.py` / `early.py` / `hours_view.py` (scans), `dips.py`, `study.py` (hash d74f456a), `stress.py`; data `/var/tmp/soccer4`, outputs `archive/soccer/alpha_*`.
+EXPLORE Nov 24 - Dec 10 (1,483 matches), CHECK Oct 1 - Nov 20 (700 random), TEST Dec 11 - 28 (1,145). **All used now**, except that rule A was never computed on Dec 11 - 28.
+- **A, offer a team at 5 - 15c in a 2c+ spread, held:** +2.8c where found, CHECK +2.0c (t 1.2): FAIL. **B, bid 5c behind where no goal can hurt by over 0.5c, 5+ quiet minutes:** 5-minute value CHECK +4.7c (t 3.2), TEST +2.2c (t 1.85, Holm p 0.065): FAIL.
+  B closed at the real quote with the fee kept only +0.7c (t 0.8) on CHECK + TEST.
+- **Lead only (seen after the verdict): 8c behind** keeps +3.5c sold (t 3.2), +8.6c held (t 2.5), 172 CHECK + TEST matches, $1.30 - 3 a day at 10 contracts; deeper is steadily better, the side a goal can hurt -5.8c.
+  (First written as +4.3c: fills with no quote inside 15c were closed at the result. Close at the last quote whatever the spread.)
+- **Forward test of the 8c dip, rule FIXED Dec 29 2026** (user's decision; `dip_forward.py`, hash in the registry): kick-offs from 2026-12-30 19:15 UTC (moved earlier from Dec 31 before any had kicked off, user's request), one look at the first 200 matches with a fill (about 25 - 40 days) or the end of February (at least
+  120). PASS: sold at the quote after 5 minutes t >= 2, held > 0, both halves > 0, > 0 without the best five. Nothing runs in between; prices are public and downloaded afterwards into `archive/soccer/forward`.
+  Command: `arch -x86_64 .venv/bin/python -W ignore research/soccer_alpha/dip_forward.py update` (~6 min, every two weeks or so, because Kalshi moves markets to a slower archive after about 5 weeks). It shows only the count until the look.
+  `tests/test_soccer_alpha.py` hashes the code it uses (`study.dip`, `dips.orders`, `quote`, `build`, `fair`, `soccer_deep` table / score / model, `fetch`): don't edit those before the look.
+- Goals are what ruin resting orders: at the best price the side a goal can hurt loses 3.7c in 5 minutes, the other 0.5c. Taker: 0 of 29,695 cells with t >= 3 at 5 minutes. Before kick-off, main prices are within 1 - 3c of results.
+- **Traps:** a 5-minute value at the mid isn't money, so also close at the quote (`stress.py`). In thin markets the price can leap past an offer with no trade printed: count that as a fill too, or losses go missing. Ideas found on the first 335 - 700 matches mostly vanished by 1,483.
 
 ## Breakout study (research only; Dec 26 2026)
 
