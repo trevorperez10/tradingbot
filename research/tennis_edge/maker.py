@@ -101,6 +101,7 @@ def ups(o):
 
 
 def build_lib():
+    Path(LIB).parent.mkdir(parents=True, exist_ok=True)                          # /var/tmp is emptied by a restart
     subprocess.run(["clang", "-O2", "-arch", platform.machine(), "-shared", "-o", LIB, str(HERE / "engine.c"), "-lm"], check=True)
 
 
